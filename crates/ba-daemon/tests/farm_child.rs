@@ -202,7 +202,12 @@ fn windows_retained_gpu_sequence() {
     };
     let input = root.path().join("scene.blend");
     fs::write(&input, &scene).unwrap();
-    let daemon = Path::new(env!("CARGO_BIN_EXE_ba-daemon"));
+    // Cross-built tests are staged beside the daemon, not at the build host's path.
+    let built = Path::new(env!("CARGO_BIN_EXE_ba-daemon"));
+    let staged = std::env::current_exe()
+        .unwrap()
+        .with_file_name("ba-daemon.exe");
+    let daemon = if built.is_absolute() { built } else { &staged };
     let library = blender_sys::loaded_lib_path();
     let recipe = Recipe {
         device,
