@@ -2518,14 +2518,17 @@ fn remote_still_blocker(
     if preview {
         return Some("preview");
     }
+    // An EEVEE scene this session renders on Cycles CPU instead: the sealed scene is EEVEE.
+    if fallback {
+        return Some("not_cycles");
+    }
     if format != "PNG" {
         return Some("png_settings");
     }
     let device = params["device"]
         .as_str()
         .is_some_and(|device| !device.eq_ignore_ascii_case("AUTO"));
-    let overridden = fallback
-        || device
+    let overridden = device
         || [
             "engine",
             "camera",
@@ -2565,7 +2568,7 @@ fn remote_stills_refuse_per_call_differences_before_export() {
     );
     assert_eq!(
         remote_still_blocker(&json!({}), false, true, "PNG"),
-        Some("overrides")
+        Some("not_cycles")
     );
     for format in ["JPEG", "OPEN_EXR"] {
         assert_eq!(

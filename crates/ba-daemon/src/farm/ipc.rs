@@ -358,6 +358,19 @@ fn drive(
     }
 }
 
+/// The longest the actor waits for the broker's next reply once the scene is uploaded. A
+/// shared run hears from its own home lane or a verified unit within one unit's render. A
+/// remote-first still may stay silent while a worker stages the scene (the broker's bounded
+/// wait, after which no worker may lease it). Rendering, result transfer and receipt verification
+/// then each have a separate 600 s budget. Cancellation interrupts the socket immediately.
+fn reply_deadline(remote: bool, scene_bytes: u64) -> Duration {
+    if remote {
+        ba_farm::broker::remote_wait(scene_bytes) + RENDER * 3
+    } else {
+        RENDER
+    }
+}
+
 pub(super) struct Client {
     pub root: PathBuf,
     pub session: String,
@@ -492,7 +505,9 @@ impl FarmClient for Client {
             .with_hint("Free disk space in the farm state directory and retry.")),
             _ => return Err(failed("invalid upload response")),
         }
-        socket.set_read_timeout(Some(RENDER)).map_err(failed)?;
+        socket
+            .set_read_timeout(Some(reply_deadline(remote, scene.len() as u64)))
+            .map_err(failed)?;
         socket.set_write_timeout(Some(RENDER)).map_err(failed)?;
         let interrupt = socket.try_clone().map_err(failed)?;
         let cancel = jobs::cancel_check();
@@ -637,4 +652,32 @@ fn old_or_different_actors_cannot_authorize_an_upload() {
     ] {
         assert!(!compatible(&home, stale, device));
     }
+}
+
+#[test]
+fn remote_stills_wait_for_staging_plus_one_unit_and_shared_runs_do_not() {
+    for bytes in [1, 1 << 30, ba_farm::MAX_SCENE as u64] {
+        assert_eq!(reply_deadline(false, bytes), RENDER);
+    }
+    // A lease at the end of staging must still allow all three post-lease phases.
+    let large = reply_deadline(true, 1 << 30);
+    assert_eq!(large, RENDER * 3 + Duration::from_secs(120 + 1024));
+    assert!(large - ba_farm::broker::remote_wait(1 << 30) > Duration::from_secs(15 + 3 * 600));
+    // Bounded by the scene envelope.
+    assert!(reply_deadline(true, ba_farm::MAX_SCENE as u64) < Duration::from_secs(24 * 3600));
+}
+
+#[test]
+fn cancel_interrupts_even_the_longest_remote_wait() {
+    let (mut actor, _broker) = transport::pair().unwrap();
+    actor
+        .set_read_timeout(Some(reply_deadline(true, ba_farm::MAX_SCENE as u64)))
+        .unwrap();
+    let interrupt = actor.try_clone().unwrap();
+    let started = Instant::now();
+    let reader = thread::spawn(move || read::<Reply>(&mut actor).is_err());
+    thread::sleep(Duration::from_millis(50));
+    transport::interrupt(&interrupt, Shutdown::Both);
+    assert!(reader.join().unwrap());
+    assert!(started.elapsed() < Duration::from_secs(5));
 }

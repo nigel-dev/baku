@@ -1143,8 +1143,9 @@ pub(super) fn run_still(
     };
     let stage = TempDir(unique_path(&ctx.state.scratch_dir, "ba-farm-still"));
     let mut lane = FarmLane::new(eng, recipe, vec![frame], stage.path().to_path_buf())?;
+    // Explicit: a remote still is never compared with a home frame.
     let spec = RunSpec {
-        calibration: Calibration::Default,
+        calibration: Calibration::Off,
         session: session.clone(),
         job: jobs::current_job_id(),
         recipe,
@@ -1316,6 +1317,15 @@ fn remote_still(
     script: Script,
     params: Value,
 ) -> (Result<Value, CommandError>, usize, Option<[u8; 4]>) {
+    remote_still_in("CYCLES", script, params)
+}
+
+#[cfg(test)]
+fn remote_still_in(
+    scene_engine: &'static str,
+    script: Script,
+    params: Value,
+) -> (Result<Value, CommandError>, usize, Option<[u8; 4]>) {
     use std::{cell::Cell, rc::Rc};
     struct Broker(Script, Rc<Cell<usize>>);
     impl ba_protocol::farm::FarmClient for Broker {
@@ -1331,6 +1341,7 @@ fn remote_still(
         ) -> Result<Outcome, CommandError> {
             self.1.set(self.1.get() + 1);
             assert_eq!(spec.placement, Placement::Remote);
+            assert_eq!(spec.calibration, Calibration::Off);
             assert_eq!(spec.recipe.product, Product::Sequence);
             assert_eq!(spec.frames, [3]);
             assert!(scene.starts_with(b"BLENDER"));
@@ -1368,7 +1379,9 @@ fn remote_still(
     }
     blender_sys::shared_engine(move |engine| {
         engine.file_reset(64, 64, 1, 24).unwrap();
-        engine.rna_set_str("scene.render.engine", "CYCLES").unwrap();
+        engine
+            .rna_set_str("scene.render.engine", scene_engine)
+            .unwrap();
         engine.rna_set_str("scene.cycles.device", "CPU").unwrap();
         engine
             .rna_set_str("scene.render.image_settings.file_format", "PNG")
@@ -1518,4 +1531,18 @@ fn a_declined_or_overridden_remote_still_renders_locally() {
     let result = result.unwrap();
     assert_eq!(calls, 0);
     assert!(result.get("farm").is_none() && result.get("farm_ineligibility").is_none());
+}
+
+#[test]
+fn an_eevee_scene_rendered_on_cycles_here_stays_local_as_not_cycles() {
+    let worker = Script::Worker(Device::Optix, false);
+    let (result, calls, _) = remote_still_in("BLENDER_EEVEE", worker, still_params(json!({})));
+    let result = result.unwrap();
+    assert_eq!(calls, 0);
+    assert_eq!(
+        result["farm_ineligibility"]["reason"], "not_cycles",
+        "{result}"
+    );
+    assert_eq!(result["farm"]["rendered_on"], "home");
+    assert_ne!(result["device"], "OPTIX");
 }

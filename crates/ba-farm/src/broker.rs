@@ -14,7 +14,7 @@ use crate::{
     trust::Trust,
 };
 use anyhow::{Context, Result, bail, ensure};
-use ba_protocol::farm::{Placement, RemoteReceipt, RunSpec};
+use ba_protocol::farm::{Calibration, Placement, RemoteReceipt, RunSpec};
 use iroh::{EndpointAddr, EndpointId, endpoint::Connection};
 use serde_json::{Value, json};
 use std::{
@@ -64,6 +64,12 @@ fn unknown_adapters_cannot_match_even_each_other() {
 }
 
 const LOCAL: Owner = Owner::HOME;
+
+/// How long a remote-first unit waits for a worker's lease before home renders it: the
+/// staging budget a worker gets to receive this scene. Bounded by the scene envelope.
+pub fn remote_wait(scene_bytes: u64) -> Duration {
+    Duration::from_millis(crate::transfer::staging_ms(scene_bytes).into())
+}
 const MAX_RUNS: usize = 16;
 const MAX_PEERS: usize = 32;
 const HISTORY: usize = 8;
@@ -155,6 +161,11 @@ impl Run {
         self.spec.placement == Placement::Remote
     }
 
+    /// A remote-first unit's wait for a worker lease is over: only home may take it.
+    pub(crate) fn remote_expired(&self, now: Instant) -> bool {
+        self.remote_until.is_some_and(|until| now >= until)
+    }
+
     /// Each new negotiated profile first computes the *same* reference
     /// ordinal as home. Its receipt is durable but in a disjoint journal
     /// namespace. It never advances public progress or replaces home pixels.
@@ -167,6 +178,11 @@ impl Run {
         now: Instant,
     ) -> Result<Option<Lease>> {
         if self.declined.contains(&owner.peer) || !self.scheduler.can_delegate() {
+            return Ok(None);
+        }
+        // Past the wait, home owns a remote-first unit: a late worker lease would
+        // extend the caller's bounded wait by a whole unit.
+        if self.remote_expired(now) {
             return Ok(None);
         }
         if calibrate {
@@ -257,7 +273,9 @@ impl Run {
             "relay_bytes":self.relay.load(std::sync::atomic::Ordering::Relaxed),
             "ineligibility":self.refusal, "last_committed_frame":self.last_committed,
             "home_frames":self.local_count,"lanes":lanes,
-            "cycles":self.spec.recipe.device.backend(), "calibration":probes,"farm_calibration":self.spec.calibration,
+            "cycles":self.spec.recipe.device.backend(), "calibration":probes,
+            // A remote-first run never compares pixels, whatever the caller sent.
+            "farm_calibration":if self.remote_first() {Calibration::Off} else {self.spec.calibration},
             "placement":self.spec.placement,
             "provenance":self.trace,
         })
@@ -757,8 +775,7 @@ impl Home {
         // A shared run starts on home, which also renders every calibration
         // reference. A remote-first run leaves its unit for a worker's offer.
         let (first, remote_until) = if spec.placement == Placement::Remote {
-            let wait = Duration::from_millis(crate::transfer::staging_ms(manifest.len).into());
-            (None, Some(now + wait))
+            (None, Some(now + remote_wait(manifest.len)))
         } else {
             let ready = s.peers.len() + 1;
             let first = scheduler.pull(LOCAL, ready, now).context("empty run")?;
@@ -816,11 +833,11 @@ impl Home {
         if r.scheduler.attempted() {
             return Some("worker_failed");
         }
-        if r.remote_until.is_some_and(|until| now >= until) {
+        if r.remote_expired(now) {
             return Some("remote_timeout");
         }
         let candidate = s.peers.iter().any(|(id, p)| {
-            matches!(p.state, "idle" | "warming" | "rendering")
+            matches!(p.state, "idle" | "warming" | "rendering" | "calibrating")
                 && !r.declined.contains(&p.owner.peer)
                 && self.allowed(s, *id, p.owner, r)
         });
@@ -1323,7 +1340,7 @@ mod remote_first {
     }
 
     fn wait() -> Duration {
-        Duration::from_millis(crate::transfer::staging_ms(scene().len() as u64).into())
+        remote_wait(scene().len() as u64)
     }
 
     /// Drive a run whose only unit is already committed to its end.
@@ -1457,6 +1474,126 @@ mod remote_first {
             "the yielded attempt cannot commit a second winner"
         );
         assert_eq!(run.home_only().unwrap()["reason"], "local_priority");
+    }
+
+    #[tokio::test]
+    async fn a_large_scene_waits_its_whole_staging_budget() {
+        let rig = rig(CPU, CPU, false);
+        let large = [b"BLENDER".as_slice(), &vec![5; 3 << 20]].concat();
+        let wait = remote_wait(large.len() as u64);
+        assert_eq!(
+            wait,
+            Duration::from_secs(124),
+            "120 s grace plus 1 s per started MiB"
+        );
+        assert!(wait > self::wait());
+        let spec = spec(Placement::Remote, vec![42], Device::Cpu);
+        let mut run = rig
+            .driver
+            .home
+            .start(spec, GENERATION, large)
+            .unwrap()
+            .unwrap();
+        rig.driver.advance(wait - Duration::from_secs(1));
+        assert!(
+            poll(&mut run).is_none(),
+            "home cut a large scene's transfer short"
+        );
+        rig.driver.advance(Duration::from_secs(1));
+        render_home(&mut run).await;
+        assert_eq!(run.home_only().unwrap()["reason"], "remote_timeout");
+    }
+
+    #[tokio::test]
+    async fn a_worker_cannot_lease_the_unit_after_the_wait() {
+        let rig = rig(CPU, CPU, false);
+        let spec = spec(Placement::Remote, vec![42], Device::Cpu);
+        let mut run = rig
+            .driver
+            .home
+            .start(spec, GENERATION, scene())
+            .unwrap()
+            .unwrap();
+        // Staged in time, but the lease request arrives after the wait.
+        let envelope = rig.driver.offer(rig.lane).unwrap().unwrap();
+        rig.driver.fetch(&envelope).unwrap();
+        rig.driver.advance(wait());
+        assert!(rig.driver.take(&envelope).unwrap().is_none());
+        // Nor is it offered again while home has not taken it yet.
+        assert!(rig.driver.offer(rig.lane).unwrap().is_none());
+        render_home(&mut run).await;
+        assert_eq!(run.home_only().unwrap()["reason"], "remote_timeout");
+        assert_eq!(rig.driver.home.lock().runs[&run.id()].local_count, 1);
+    }
+
+    #[tokio::test]
+    async fn a_calibrating_worker_still_counts_as_taking_the_unit() {
+        let rig = rig(CPU, CPU, false);
+        let spec = spec(Placement::Remote, vec![42], Device::Cpu);
+        let mut run = rig
+            .driver
+            .home
+            .start(spec, GENERATION, scene())
+            .unwrap()
+            .unwrap();
+        for state in ["calibrating", "rendering", "warming"] {
+            rig.driver
+                .home
+                .lock()
+                .peers
+                .get_mut(&rig.lane.id)
+                .unwrap()
+                .state = state;
+            assert!(poll(&mut run).is_none(), "{state} worker was skipped");
+        }
+        rig.driver
+            .home
+            .lock()
+            .peers
+            .get_mut(&rig.lane.id)
+            .unwrap()
+            .state = "yielded";
+        render_home(&mut run).await;
+        assert_eq!(run.home_only().unwrap()["reason"], "worker_unavailable");
+    }
+
+    #[test]
+    fn status_reports_remote_stills_uncalibrated_and_keeps_local_reasons() {
+        let rig = rig(CPU, CPU, false);
+        let shared = rig
+            .driver
+            .home
+            .start(
+                spec(Placement::Shared, vec![1], Device::Cpu),
+                GENERATION,
+                scene(),
+            )
+            .unwrap()
+            .unwrap();
+        let remote = rig
+            .driver
+            .home
+            .start(
+                spec(Placement::Remote, vec![2], Device::Cpu),
+                GENERATION,
+                scene(),
+            )
+            .unwrap()
+            .unwrap();
+        let status = rig.driver.home.snapshot();
+        for job in status["jobs"].as_array().unwrap() {
+            let expected = if job["placement"] == "remote" {
+                "off"
+            } else {
+                "default"
+            };
+            assert_eq!(job["farm_calibration"], expected, "{job}");
+        }
+        drop((shared, remote));
+        for reason in ["edit_buffers", "overrides", "auto_camera", "not_cycles"] {
+            rig.driver.home.local_only(reason);
+            assert_eq!(rig.driver.home.snapshot()["reason"], reason);
+        }
     }
 
     #[tokio::test]

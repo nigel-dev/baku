@@ -268,6 +268,7 @@ impl Home {
             s.order.push_back(id);
             let r = &s.runs[&id];
             if !r.scheduler.can_delegate()
+                || r.remote_expired(self.now())
                 || r.declined.contains(&owner.peer)
                 || !self.allowed(&s, peer, owner, r)
             {
