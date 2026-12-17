@@ -1,10 +1,12 @@
 //! One warm Metal process per sealed offer. All mutable resource decisions
 //! are made here, outside Seatbelt. No live document or CAS is mounted.
-use super::{child::Task, launcher::Launcher};
+use super::{
+    child::{Done, Task},
+    launcher::Launcher,
+};
 use anyhow::{Context, Result, ensure};
-use ba_farm::{CancellationToken, Device, Recipe, Unit, sandbox, wire::Reason};
+use ba_farm::{CancellationToken, Device, Recipe, sandbox, wire::Reason};
 use ba_supervisor::{Permit, gpu_slot};
-use serde::{Deserialize, Serialize};
 use std::{
     collections::VecDeque,
     fs,
@@ -19,14 +21,6 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     process::{Child, ChildStdin, ChildStdout, Command},
 };
-
-#[derive(Clone, Copy, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Done {
-    pub unit: Unit,
-    pub started_us: u64,
-    pub ended_us: u64,
-}
 
 #[derive(Default)]
 pub(super) struct Pool {

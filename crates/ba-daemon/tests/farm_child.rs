@@ -178,6 +178,114 @@ fn windows_contained_cycles_reference() {
     ba_farm::png::validate(&png, [64, 64]).unwrap();
 }
 
+/// One retained AppContainer GPU child renders several units of one sealed
+/// scene, matches a cold child's pixels and refuses a changed recipe.
+#[cfg(windows)]
+#[test]
+#[ignore = "requires exclusive local Windows GPU test capacity"]
+fn windows_retained_gpu_sequence() {
+    use std::{
+        io::Write,
+        time::{Duration, Instant},
+    };
+    assert_eq!(std::env::var("BAKU_GPU").as_deref(), Ok("1"));
+    let device =
+        Device::from_backend(&std::env::var("BAKU_FARM_DEVICE").unwrap_or_else(|_| "OPTIX".into()))
+            .expect("BAKU_FARM_DEVICE names a Cycles backend");
+    assert_ne!(device, Device::Cpu);
+    let root = tempfile::tempdir().unwrap();
+    // This process never initializes a GPU. Only the contained child does.
+    let scene = {
+        let engine = BlenderEngine::init_default(false).unwrap();
+        let _editor = prepare(&engine, "GPU");
+        render_export::seal(&engine, root.path()).unwrap()
+    };
+    let input = root.path().join("scene.blend");
+    fs::write(&input, &scene).unwrap();
+    let daemon = Path::new(env!("CARGO_BIN_EXE_ba-daemon"));
+    let library = blender_sys::loaded_lib_path();
+    let recipe = Recipe {
+        device,
+        product: Product::Sequence,
+        width: 128,
+        height: 72,
+        percentage: 100,
+        samples: 4,
+    };
+    let task = |recipe: Recipe, ordinal: u32, frame: i32| {
+        ba_protocol::encode_frame(&json!({
+            "recipe":recipe, "unit":Unit {ordinal, frame, recipe_index: 0}, "retain":true
+        }))
+        .unwrap()
+    };
+    let lane = |frames: &[i32]| {
+        let output = root.path().join(format!("out-{}", frames.len()));
+        fs::create_dir(&output).unwrap();
+        let mut job = sandbox::windows::Job::spawn_retained(
+            daemon,
+            library.parent().unwrap(),
+            &input,
+            &output,
+            device,
+        )
+        .unwrap();
+        let mut channel = job.resume().unwrap();
+        let mut rendered = vec![];
+        for (ordinal, &frame) in frames.iter().enumerate() {
+            let started = Instant::now();
+            channel
+                .tasks
+                .write_all(&task(recipe, ordinal as u32, frame))
+                .unwrap();
+            let done: Value = ba_protocol::read_frame_with_limit(&mut channel.replies, 2048)
+                .unwrap()
+                .expect("no retained receipt");
+            assert_eq!(done["unit"]["frame"], json!(frame));
+            let png = job.take_frame().unwrap();
+            let pixels = ba_farm::png::canonical(&png, [128, 72]).unwrap();
+            rendered.push((pixels, started.elapsed()));
+            assert!(job.reusable().unwrap());
+        }
+        assert!(
+            fs::read_dir(&output).unwrap().next().is_none(),
+            "retained frames are never copied to the caller directory"
+        );
+        (job, channel, rendered)
+    };
+
+    let (mut job, mut channel, warm) = lane(&[1, 2, 3, 3]);
+    let changed = Recipe {
+        samples: 8,
+        ..recipe
+    };
+    channel.tasks.write_all(&task(changed, 4, 4)).unwrap();
+    assert!(
+        !matches!(
+            ba_protocol::read_frame_with_limit::<_, Value>(&mut channel.replies, 2048),
+            Ok(Some(_))
+        ),
+        "a changed recipe must end the retained child"
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while job.reusable().unwrap() {
+        assert!(Instant::now() < deadline, "refusing child kept running");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    job.kill().unwrap();
+
+    let (mut cold_job, _channel, cold) = lane(&[3]);
+    cold_job.kill().unwrap();
+    assert!(
+        warm[2].0 == cold[0].0 && warm[2].0 == warm[3].0,
+        "retained pixels differ from a cold child"
+    );
+    let times: Vec<_> = warm.iter().map(|(_, elapsed)| elapsed).collect();
+    eprintln!(
+        "retained {device:?} units: {times:?}; cold unit {:?}",
+        cold[0].1
+    );
+}
+
 #[test]
 fn cpu_child_enforces_containment_pixel_parity_and_export_policy() {
     let root = tempfile::tempdir().unwrap();

@@ -158,6 +158,8 @@ pub(super) fn cohort(device: Device, mixed: bool) -> Result<Cohort> {
 pub(super) struct Launcher {
     #[cfg(target_os = "macos")]
     pub pool: super::metal::Pool,
+    #[cfg(windows)]
+    pub pool: super::retained::Pool<super::retained::Lane>,
     pub exe: PathBuf,
     pub ready: AtomicBool,
     pub demand: fs::File,
@@ -174,6 +176,11 @@ impl Renderer for Launcher {
             self.ready.store(false, Ordering::Release);
             self.pool.retire().await;
         }
+    }
+    /// The offer, connection or idle lane ended. Kill any retained child.
+    #[cfg(windows)]
+    async fn retire(&self) {
+        self.pool.retire().await;
     }
     async fn warmup(&self) -> Result<(), Reason> {
         if self.ready.load(Ordering::Acquire) {
@@ -194,7 +201,7 @@ impl Renderer for Launcher {
     }
 
     fn busy(&self) -> bool {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         if self.pool.pressure() {
             return true;
         }
@@ -229,6 +236,8 @@ impl Renderer for Launcher {
                 probe: false,
                 #[cfg(target_os = "macos")]
                 retain: self.device == Device::Metal,
+                #[cfg(windows)]
+                retain: self.device != Device::Cpu,
             },
             stop,
         )
@@ -238,6 +247,11 @@ impl Renderer for Launcher {
 
 impl Launcher {
     fn residency_credit(&self) -> Result<(), Reason> {
+        // A retained lane already owns its permit; its pressure is reported by busy().
+        #[cfg(windows)]
+        if self.pool.holds() {
+            return Ok(());
+        }
         if !matches!(self.device, Device::Cpu | Device::Metal)
             && !Permit::has_idle_capacity(
                 self.config.max_gpu_sessions,
@@ -265,6 +279,15 @@ impl Launcher {
         if self.device == Device::Metal {
             return self.pool.run(self, scene, task, stop).await;
         }
+        #[cfg(windows)]
+        if task.retain {
+            return self.retained(scene, task, stop).await;
+        }
+        // A factory probe needs the permit a retained lane would hold.
+        #[cfg(windows)]
+        if task.probe {
+            self.pool.retire().await;
+        }
         let exe = self.exe.clone();
         let cfg = self.config.clone();
         let dir = self.state.clone();
@@ -290,6 +313,43 @@ impl Launcher {
         })
         .await
         .map_err(|_| failure)?
+    }
+}
+
+#[cfg(windows)]
+impl Launcher {
+    async fn retained(
+        &self,
+        scene: Option<Arc<tempfile::TempPath>>,
+        task: child::Task,
+        stop: CancellationToken,
+    ) -> Result<Vec<u8>, Reason> {
+        let scene = scene.ok_or(Reason::Failed)?;
+        let cx = super::retained::Context {
+            config: self.config.clone(),
+            state: self.state.clone(),
+            exe: self.exe.clone(),
+            device: self.device,
+            running: self.running.clone(),
+            demand: self.demand.try_clone().map_err(|_| Reason::Failed)?,
+        };
+        let pool = self.pool.clone();
+        let running = self.running.clone();
+        // As for a single-use child, a dropped connection cancels the unit
+        // but the detached task still kills the job before releasing admission.
+        let _cancel = stop.clone().drop_guard();
+        tokio::spawn(async move {
+            let result = pool.unit(cx, scene, task, stop).await;
+            running.store(false, Ordering::Release);
+            match result {
+                Ok(Some(png)) => Ok(png),
+                Ok(None) => Err(Reason::LocalPriority),
+                Err(e) if disk_full(&e) => Err(Reason::CacheFull),
+                Err(_) => Err(Reason::Failed),
+            }
+        })
+        .await
+        .map_err(|_| Reason::Failed)?
     }
 }
 
@@ -611,7 +671,7 @@ async fn cached_warmup_withholds_credit_until_residency_returns() {
     let root = tempfile::tempdir().unwrap();
     let prefix = root.path().join("gpu");
     let lane = Launcher {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         pool: Default::default(),
         config: BaConfig {
             max_gpu_sessions: 1,

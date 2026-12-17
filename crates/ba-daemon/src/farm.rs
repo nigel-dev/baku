@@ -9,6 +9,8 @@ mod launcher;
 mod metal;
 #[cfg(all(test, target_os = "linux", feature = "script"))]
 mod physical;
+#[cfg(any(windows, test))]
+mod retained;
 mod scratch;
 mod watch;
 #[cfg(any(windows, test))]
@@ -462,7 +464,7 @@ impl Broker {
         scratch::sweep(&self.state);
         let cache = self.state.join("cache");
         let launcher = launcher::Launcher {
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", windows))]
             pool: Default::default(),
             exe: std::env::current_exe()?.canonicalize()?,
             ready: Default::default(),
@@ -472,7 +474,7 @@ impl Broker {
             device,
             running: Default::default(),
         };
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         let intervals = launcher.pool.history.clone();
         #[cfg(windows)]
         let runtime_bytes = ba_farm::sandbox::windows::runtime_bytes(
@@ -617,7 +619,7 @@ impl Broker {
                 draining = true;
             }
             let snapshot = worker.snapshot();
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", windows))]
             let snapshot = {
                 let mut snapshot = snapshot;
                 snapshot["workers"][0]["timings"] = intervals
@@ -775,18 +777,27 @@ fn supervise(mode: &str, activate: bool, cpu: bool) -> Result<()> {
     std::process::exit(code)
 }
 
+fn render_child(reply: Option<&str>) -> Result<()> {
+    match child::serve(reply) {
+        Err(error) if error.is::<child::BackendUnavailable>() => {
+            eprintln!("ba-daemon: {error:#}");
+            std::process::exit(child::BACKEND_UNAVAILABLE)
+        }
+        result => result,
+    }
+}
+
 #[cold]
 #[inline(never)]
 pub fn entry() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     match args.as_slice() {
-        [mode] if mode == "--render-child" => match child::serve() {
-            Err(error) if error.is::<child::BackendUnavailable>() => {
-                eprintln!("ba-daemon: {error:#}");
-                std::process::exit(child::BACKEND_UNAVAILABLE)
-            }
-            result => result,
-        },
+        [mode] if mode == "--render-child" => render_child(None),
+        // Only the trusted Windows launcher appends its private reply handle.
+        #[cfg(windows)]
+        [mode, flag, handle] if mode == "--render-child" && flag == "--reply" => {
+            render_child(Some(handle))
+        }
         [mode] if mode == "--farm-verify" => launcher::verify(),
         [mode, rest @ ..] if mode == "--farm-admin" => admin::run(rest),
         [mode, rest @ ..] if mode == "--farm-home" || mode == "--farm-worker" => {

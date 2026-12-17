@@ -66,7 +66,15 @@ station and desktop for the Blender DLL's Win32 dependencies, including
 when launched in a service session. A private runtime copy and the sealed scene
 are read-only to the child; the writable scratch tree is separate. Jobs
 therefore need local disk space for a copy of the runtime. A Windows
-GPU request does not silently switch to the CPU lane.
+GPU request does not silently switch to the CPU lane. The factory probe
+and the CPU lane start one child per unit. A GPU lane stages and starts
+one child for the first unit of a prepared offer. That child opens and
+verifies the sealed scene once, then renders later units of the same
+scene and recipe; each unit is admitted separately and returns one
+bounded receipt and frame. The whole job is killed at the end of the
+offer, on cancellation, disconnect, local priority or residency pressure,
+a failed or invalid unit, two idle minutes, or after half its CPU-time
+budget, when the next unit starts a fresh child.
 
 The supported input is an uncompressed exact copy and its referenced fluid
 samples (64 GiB combined). The exporter checks live RNA, packed state, the native BPath walk

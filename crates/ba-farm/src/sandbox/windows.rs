@@ -19,6 +19,11 @@
 //! Every proof is repeated in [`child_paths`] inside the child before Blender loads. The frame is
 //! written only in the private tree and copied into the caller's empty output directory by
 //! [`Job::try_wait`] after a successful exit, so caller files never carry an AppContainer ACE.
+//!
+//! A retained GPU child ([`Job::spawn_retained`]) is the same boundary with one more inherited
+//! handle: the write end of a private reply pipe. It renders further units of its one sealed
+//! scene. Each frame is returned by [`Job::take_frame`] as bytes, read through a handle that
+//! denies write sharing and deleted through that same handle. Nothing is copied to the caller.
 
 use std::ffi::{OsString, c_void};
 use std::fs::File;
@@ -93,6 +98,12 @@ pub fn available(device: Device) -> bool {
 /// `output` must be absolute. The directory and the file must be plain, single-link objects and
 /// the size is capped at [`super::MAX_OUTPUT_BYTES`].
 pub fn open_frame(output: &Path) -> Result<(File, u64)> {
+    open_frame_as(output, f::GENERIC_READ)
+}
+
+/// [`open_frame`] with extra access. The share mode is always read-only, so the open fails while
+/// any writer exists and no writer can open the file while this handle is live.
+fn open_frame_as(output: &Path, access: u32) -> Result<(File, u64)> {
     ensure!(
         output.is_absolute(),
         "output directory must be absolute: {}",
@@ -121,7 +132,7 @@ pub fn open_frame(output: &Path) -> Result<(File, u64)> {
     let path = output.join(super::FRAME_FILE);
     let file = open_handle(
         &path,
-        f::GENERIC_READ,
+        access,
         files::FILE_SHARE_READ,
         files::OPEN_EXISTING,
         files::FILE_FLAG_OPEN_REPARSE_POINT,
@@ -742,6 +753,10 @@ fn job_limits(job: f::HANDLE) -> Result<jobapi::JOBOBJECT_EXTENDED_LIMIT_INFORMA
 }
 
 fn active_processes(job: f::HANDLE) -> Result<u32> {
+    Ok(accounting(job)?.ActiveProcesses)
+}
+
+fn accounting(job: f::HANDLE) -> Result<jobapi::JOBOBJECT_BASIC_ACCOUNTING_INFORMATION> {
     let mut info = jobapi::JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
     check(
         unsafe {
@@ -753,9 +768,15 @@ fn active_processes(job: f::HANDLE) -> Result<u32> {
                 ptr::null_mut(),
             )
         },
-        "read the render job process count",
+        "read the render job accounting",
     )?;
-    Ok(info.ActiveProcesses)
+    Ok(info)
+}
+
+/// A retained child may take another unit only while at least half of the job's certified
+/// user-CPU budget is left. The limit itself is never raised; a spent lane is replaced.
+fn cpu_headroom(total_user_100ns: i64) -> bool {
+    total_user_100ns >= 0 && total_user_100ns.saturating_mul(2) < CPU_TIME_LIMIT_100NS
 }
 
 fn ensure_job_limits(
@@ -1033,10 +1054,15 @@ fn create_process_suspended(
     args: &[OsString],
     staged: &mut Staged,
     cwd: &Path,
-    handles: [f::HANDLE; 2],
+    // stdin, the NUL stdout/stderr handle and, for a retained child, its reply pipe.
+    handles: &[f::HANDLE],
     token: &Owned,
     job: &Owned,
 ) -> Result<thr::PROCESS_INFORMATION> {
+    ensure!(
+        (2..=3).contains(&handles.len()),
+        "unexpected inherited handle set"
+    );
     let exe_name = wide(exe)?;
     let cwd_name = wide(cwd)?;
     let mut command = command_line(exe, args);
@@ -1046,7 +1072,7 @@ fn create_process_suspended(
     // There must be no unassigned-process window if the broker dies.
     let jobs = [job.0];
     let mut list = AttributeList::new(2)?;
-    list.handles(thr::PROC_THREAD_ATTRIBUTE_HANDLE_LIST, &handles)?;
+    list.handles(thr::PROC_THREAD_ATTRIBUTE_HANDLE_LIST, handles)?;
     list.handles(thr::PROC_THREAD_ATTRIBUTE_JOB_LIST, &jobs)?;
     let mut info = startup_info(&list, handles[0], handles[1]);
     info.StartupInfo.lpDesktop = staged.desktop.path.as_mut_ptr();
@@ -1085,6 +1111,9 @@ pub struct Job {
     process: f::HANDLE,
     thread: f::HANDLE,
     stdin: Option<f::HANDLE>,
+    /// Read end of a retained child's reply pipe until [`Job::resume`] hands it out.
+    replies: Option<f::HANDLE>,
+    retained: bool,
     root: PathBuf,
     private_out: PathBuf,
     output: PathBuf,
@@ -1118,6 +1147,29 @@ impl Job {
             scene,
             output,
             device,
+            false,
+        )
+    }
+
+    /// Starts one contained GPU `--render-child --reply <handle>` that renders further units of
+    /// the same sealed scene. It has the same token, job limits, private runtime and scene copy
+    /// as [`Job::spawn`]. The only addition is the inherited write end of a private reply pipe,
+    /// whose value is the final argument. Use [`Job::resume`], never [`Job::start`].
+    pub fn spawn_retained(
+        exe: &Path,
+        lib: &Path,
+        scene: &Path,
+        output: &Path,
+        device: Device,
+    ) -> Result<Self> {
+        Self::launch(
+            exe,
+            &[OsString::from("--render-child"), OsString::from("--reply")],
+            lib,
+            scene,
+            output,
+            device,
+            true,
         )
     }
 
@@ -1128,10 +1180,15 @@ impl Job {
         scene: &Path,
         output: &Path,
         device: Device,
+        retain: bool,
     ) -> Result<Self> {
         ensure!(
             available(device),
             "no certified Windows containment for this device lane"
+        );
+        ensure!(
+            !retain || device != Device::Cpu,
+            "only a GPU render child can be retained"
         );
         for (what, path) in [
             ("executable", exe),
@@ -1207,6 +1264,17 @@ impl Job {
 
         let (stdin_read, stdin_write) = pipe()?;
         let nul = nul_handle()?;
+        let mut args = args.to_vec();
+        let mut handles = vec![stdin_read.0, nul.0];
+        let reply = if retain {
+            let (read, write) = reply_pipe()?;
+            // Inherited handles keep their value in the child, which verifies the type.
+            args.push(OsString::from(write.0.addr().to_string()));
+            handles.push(write.0);
+            Some((read, write))
+        } else {
+            None
+        };
         let restricted = restricted_token()?;
         let lowbox = app_container_token(&restricted, &app)?;
         let private_exe = staged.bin.join(
@@ -1223,15 +1291,17 @@ impl Job {
         let job = create_job(memory_limit)?;
         let created = create_process_suspended(
             &private_exe,
-            args,
+            &args,
             &mut staged,
             &root,
-            [stdin_read.0, nul.0],
+            &handles,
             &lowbox,
             &job,
         )?;
         drop(stdin_read);
         drop(nul);
+        // Only the child keeps the reply write end, so its death reads as EOF here.
+        let replies = reply.map(|(read, _write)| read);
         let process = Owned(created.hProcess);
         let thread = Owned(created.hThread);
         let verified = (|| -> Result<()> {
@@ -1258,6 +1328,8 @@ impl Job {
             process: process.take(),
             thread: thread.take(),
             stdin: Some(stdin_write.take()),
+            replies: replies.map(Owned::take),
+            retained: retain,
             root,
             private_out: staged.out,
             output: output.to_path_buf(),
@@ -1399,6 +1471,31 @@ fn pipe() -> Result<(Owned, Owned)> {
     Ok((Owned(read), write))
 }
 
+/// A retained child's reply pipe: `(private read end, inheritable write end)`.
+fn reply_pipe() -> Result<(Owned, Owned)> {
+    let attributes = sec::SECURITY_ATTRIBUTES {
+        nLength: size_of::<sec::SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: ptr::null_mut(),
+        bInheritHandle: 1,
+    };
+    let mut read: f::HANDLE = ptr::null_mut();
+    let mut write: f::HANDLE = ptr::null_mut();
+    check(
+        unsafe { pipes::CreatePipe(&mut read, &mut write, &attributes, 0) },
+        "create the render child reply pipe",
+    )?;
+    ensure!(
+        !read.is_null() && !write.is_null(),
+        "the reply pipe is null"
+    );
+    let (read, write) = (Owned(read), Owned(write));
+    check(
+        unsafe { f::SetHandleInformation(read.0, f::HANDLE_FLAG_INHERIT, 0) },
+        "make the reply read end private",
+    )?;
+    Ok((read, write))
+}
+
 fn nul_handle() -> Result<Owned> {
     let name = wide_str("NUL");
     let attributes = sec::SECURITY_ATTRIBUTES {
@@ -1465,6 +1562,10 @@ impl Job {
     /// closed after the frame, which the child's bounded reader turns into EOF.
     pub fn start(&mut self, frame: &[u8]) -> Result<()> {
         ensure!(!self.started, "the render child has already been started");
+        ensure!(
+            !self.retained,
+            "a retained render child is started with resume"
+        );
         let handle = self
             .stdin
             .take()
@@ -1490,11 +1591,103 @@ impl Job {
         self.exit
     }
 
+    /// Resumes an admitted retained child and hands its two pipe ends to the caller, once.
+    ///
+    /// Tasks are written to [`Channel::tasks`]; the child answers each with one bounded frame on
+    /// [`Channel::replies`] after it created its private frame. Dropping the channel closes the
+    /// task pipe, which the child reads as EOF.
+    pub fn resume(&mut self) -> Result<Channel> {
+        ensure!(
+            self.retained && !self.started && self.exit.is_none(),
+            "only a fresh retained render child can be resumed"
+        );
+        let tasks = self
+            .stdin
+            .take()
+            .ok_or_else(|| anyhow!("the render child stdin pipe is gone"))?;
+        let replies = self
+            .replies
+            .take()
+            .ok_or_else(|| anyhow!("the render child reply pipe is gone"))?;
+        // SAFETY: both pipe ends are owned by this job and handed over exactly once.
+        let channel = unsafe {
+            Channel {
+                tasks: File::from_raw_handle(tasks),
+                replies: File::from_raw_handle(replies),
+            }
+        };
+        // SAFETY: the thread handle is owned by this job and the child is suspended.
+        let resumed = unsafe { thr::ResumeThread(self.thread) };
+        ensure!(
+            resumed != u32::MAX,
+            "resume the retained render child: {}",
+            io::Error::last_os_error()
+        );
+        self.started = true;
+        Ok(channel)
+    }
+
+    /// Whether a resumed retained child is still running with at least half of the job's
+    /// certified user-CPU budget left. Anything else must be killed, never extended.
+    pub fn reusable(&self) -> Result<bool> {
+        if !self.retained || !self.started || self.exit.is_some() {
+            return Ok(false);
+        }
+        // SAFETY: the process handle is live.
+        if unsafe { thr::WaitForSingleObject(self.process, 0) } != f::WAIT_TIMEOUT {
+            return Ok(false);
+        }
+        Ok(cpu_headroom(accounting(self.job)?.TotalUserTime))
+    }
+
+    /// Reads and removes the retained child's private `frame.png`.
+    ///
+    /// The anchored, no-follow handle denies write sharing: it cannot open while the child has a
+    /// writer, and no writer can open while it is live. The size is fixed on that handle, the
+    /// bytes are read through it and the file is deleted through it, so a swapped name never
+    /// changes what is read or removed. Only bytes return; nothing is copied to caller files.
+    pub fn take_frame(&self) -> Result<Vec<u8>> {
+        ensure!(
+            self.retained && self.started && self.exit.is_none(),
+            "no live retained render child"
+        );
+        let (mut source, size) = open_frame_as(&self.private_out, f::GENERIC_READ | DELETE)?;
+        let mut bytes = Vec::with_capacity(size.min(super::MAX_OUTPUT_BYTES) as usize);
+        (&mut source)
+            .take(super::MAX_OUTPUT_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .context("read the private render frame")?;
+        ensure!(
+            bytes.len() as u64 == size,
+            "the private render frame changed while it was read"
+        );
+        let disposition = files::FILE_DISPOSITION_INFO { DeleteFile: true };
+        // SAFETY: the handle is live and the buffer is a FILE_DISPOSITION_INFO of the given size.
+        check(
+            unsafe {
+                files::SetFileInformationByHandle(
+                    source.as_raw_handle(),
+                    files::FileDispositionInfo,
+                    (&disposition as *const files::FILE_DISPOSITION_INFO).cast::<c_void>(),
+                    size_of::<files::FILE_DISPOSITION_INFO>() as u32,
+                )
+            },
+            "remove the private render frame",
+        )?;
+        drop(source);
+        super::check_png(&bytes)?;
+        Ok(bytes)
+    }
+
     /// Reports the child's exit once it happened, `true` only for a successful render.
     ///
     /// On the first successful exit the private `frame.png` is copied into the caller's output
     /// directory through a fresh, no-follow handle.
     pub fn try_wait(&mut self) -> Result<Option<bool>> {
+        ensure!(
+            !self.retained,
+            "a retained render child returns frames through take_frame"
+        );
         if !self.started {
             return Ok(None);
         }
@@ -1593,7 +1786,10 @@ impl Job {
 
 impl Drop for Job {
     fn drop(&mut self) {
-        if let Some(handle) = self.stdin.take() {
+        for handle in [self.stdin.take(), self.replies.take()]
+            .into_iter()
+            .flatten()
+        {
             // SAFETY: the handle is owned by this job.
             unsafe { f::CloseHandle(handle) };
         }
@@ -1630,6 +1826,48 @@ impl Drop for Job {
             }
         }
     }
+}
+
+/// The launcher's ends of a retained child's pipes. Replies are untrusted, bounded frames.
+pub struct Channel {
+    pub tasks: File,
+    pub replies: File,
+}
+
+/// Takes the reply pipe named by the launcher's final `--reply` argument.
+///
+/// Called by the trusted bootstrap before Blender or any peer data is touched. The boundary is
+/// proved again, the value must be an inherited pipe distinct from the standard handles, and it
+/// is made non-inheritable so no descendant can receive it.
+pub fn child_reply(value: &str) -> Result<File> {
+    prove_self()?;
+    let raw: usize = value.parse().context("invalid reply handle")?;
+    ensure!(raw != 0 && raw.to_string() == value, "invalid reply handle");
+    let handle = ptr::with_exposed_provenance_mut::<c_void>(raw);
+    ensure!(handle != f::INVALID_HANDLE_VALUE, "invalid reply handle");
+    use windows_sys::Win32::System::Console as console;
+    for id in [
+        console::STD_INPUT_HANDLE,
+        console::STD_OUTPUT_HANDLE,
+        console::STD_ERROR_HANDLE,
+    ] {
+        // SAFETY: reads this process's standard handle table.
+        ensure!(
+            unsafe { console::GetStdHandle(id) } != handle,
+            "the reply handle is a standard handle"
+        );
+    }
+    // SAFETY: querying an arbitrary handle value only reports its type or an error.
+    ensure!(
+        unsafe { files::GetFileType(handle) } == files::FILE_TYPE_PIPE,
+        "the reply handle is not a pipe"
+    );
+    check(
+        unsafe { f::SetHandleInformation(handle, f::HANDLE_FLAG_INHERIT, 0) },
+        "make the reply pipe private",
+    )?;
+    // SAFETY: the handle is a live inherited pipe that nothing else in this process owns.
+    Ok(unsafe { File::from_raw_handle(handle) })
 }
 
 /// Proves the calling process is the job's contained child and returns its fixed inputs.
@@ -2102,6 +2340,7 @@ mod tests {
             &fixture.scene,
             &fixture.output,
             Device::Cpu,
+            false,
         )
         .expect("launch the sentinel child");
         assert_ne!(job.id(), 0, "the child has no process id");
@@ -2164,6 +2403,163 @@ mod tests {
         drop(event);
     }
 
+    const RETAINED_FILTER: &str = "windows_sandbox_retained_sentinel";
+
+    /// libtest takes the appended reply handle as a `--skip` filter that matches no test.
+    fn retained_args() -> Vec<OsString> {
+        let mut args = child_args(RETAINED_FILTER);
+        args.push(OsString::from("--skip"));
+        args
+    }
+
+    fn send(channel: &mut Channel, body: &[u8]) {
+        channel
+            .tasks
+            .write_all(&(body.len() as u32).to_be_bytes())
+            .and_then(|()| channel.tasks.write_all(body))
+            .expect("write a retained task");
+    }
+
+    fn reply(channel: &mut Channel) -> Vec<u8> {
+        let mut len = [0; 4];
+        channel.replies.read_exact(&mut len).expect("reply length");
+        let mut body = vec![0; u32::from_be_bytes(len) as usize];
+        channel.replies.read_exact(&mut body).expect("reply body");
+        body
+    }
+
+    #[test]
+    #[ignore = "contained retained child, started by the sandbox tests"]
+    fn windows_sandbox_retained_sentinel() {
+        let (_, out) = child_paths().expect("the retained child must be contained");
+        let value = std::env::args().next_back().expect("reply handle argument");
+        let mut replies = child_reply(&value).expect("the reply pipe");
+        let mut flags = 0u32;
+        // SAFETY: the handle is owned by `replies`.
+        assert_ne!(
+            unsafe { f::GetHandleInformation(replies.as_raw_handle(), &mut flags) },
+            0
+        );
+        assert_eq!(
+            flags & f::HANDLE_FLAG_INHERIT,
+            0,
+            "reply pipe is inheritable"
+        );
+        assert!(child_reply("0").is_err() && child_reply("x").is_err());
+        // SAFETY: reads this process's standard input handle.
+        let stdin = unsafe {
+            windows_sys::Win32::System::Console::GetStdHandle(
+                windows_sys::Win32::System::Console::STD_INPUT_HANDLE,
+            )
+        };
+        assert!(
+            child_reply(&stdin.addr().to_string()).is_err(),
+            "a standard handle is not a reply pipe"
+        );
+        let mut input = std::io::stdin().lock();
+        loop {
+            let mut len = [0; 4];
+            if input.read_exact(&mut len).is_err() {
+                return;
+            }
+            let mut body = vec![0; u32::from_be_bytes(len) as usize];
+            input.read_exact(&mut body).expect("task body");
+            let mut payload = png_header();
+            payload.extend_from_slice(&body);
+            let mut frame = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(out.join(crate::sandbox::FRAME_FILE))
+                .expect("a fresh private frame");
+            frame.write_all(&payload).expect("write the private frame");
+            if body == b"hold" {
+                // A live writer must make the launcher refuse this frame.
+                std::mem::forget(frame);
+            }
+            replies
+                .write_all(&len)
+                .and_then(|()| replies.write_all(&body))
+                .expect("reply");
+        }
+    }
+
+    #[test]
+    fn retained_lane_is_replaced_before_half_its_cpu_budget() {
+        assert!(cpu_headroom(0));
+        assert!(cpu_headroom(CPU_TIME_LIMIT_100NS / 2 - 1));
+        assert!(!cpu_headroom(CPU_TIME_LIMIT_100NS / 2));
+        assert!(!cpu_headroom(-1));
+        assert!(!cpu_headroom(i64::MAX));
+    }
+
+    #[test]
+    fn retained_child_returns_each_frame_once_and_dies_with_its_job() {
+        let fixture = fixture();
+        let exe = std::env::current_exe().expect("test executable");
+        assert!(
+            Job::launch(
+                &exe,
+                &retained_args(),
+                &fixture.bin,
+                &fixture.scene,
+                &fixture.output,
+                Device::Cpu,
+                true,
+            )
+            .is_err(),
+            "the CPU lane is never retained"
+        );
+        let mut job = Job::launch(
+            &exe,
+            &retained_args(),
+            &fixture.bin,
+            &fixture.scene,
+            &fixture.output,
+            Device::Optix,
+            true,
+        )
+        .expect("launch the retained child");
+        verify_child(job.process, &job.app).expect("the suspended child token is contained");
+        assert!(
+            !job.reusable().unwrap(),
+            "a suspended child is not reusable"
+        );
+        assert!(job.start(b"task").is_err(), "a retained child is resumed");
+        assert!(job.take_frame().is_err());
+        let mut channel = job.resume().expect("resume the retained child");
+        assert!(job.resume().is_err(), "the channel is handed out once");
+        assert!(
+            job.try_wait().is_err(),
+            "retained frames never use the copy path"
+        );
+        for unit in [&b"unit-0"[..], b"unit-1", b"unit-2"] {
+            send(&mut channel, unit);
+            assert_eq!(reply(&mut channel), unit);
+            let frame = job.take_frame().expect("the unit frame");
+            assert!(frame.ends_with(unit), "wrong frame for {unit:?}");
+            assert!(job.take_frame().is_err(), "a frame is returned once");
+            assert!(job.reusable().unwrap());
+        }
+        assert!(
+            std::fs::read_dir(&fixture.output).unwrap().next().is_none(),
+            "nothing is copied into the caller's directory"
+        );
+        send(&mut channel, b"hold");
+        assert_eq!(reply(&mut channel), b"hold");
+        assert!(
+            job.take_frame().is_err(),
+            "a frame with a live writer handle is refused"
+        );
+        job.kill().expect("kill the retained job");
+        assert!(!job.reusable().unwrap());
+        assert_eq!(active_processes(job.job).unwrap(), 0);
+        let mut rest = [0u8; 1];
+        assert!(
+            !matches!(channel.replies.read(&mut rest), Ok(n) if n > 0),
+            "the reply pipe closes with the job"
+        );
+    }
+
     fn holding_tree() -> (Fixture, Job) {
         let fixture = fixture();
         let exe = std::env::current_exe().expect("test executable");
@@ -2180,6 +2576,7 @@ mod tests {
             &fixture.scene,
             &fixture.output,
             Device::Cpu,
+            false,
         )
         .expect("launch the holding child");
         job.start(&encode(&frame)).expect("start the holding child");

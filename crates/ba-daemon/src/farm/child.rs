@@ -7,9 +7,12 @@
 //! starts another process. The parent owns admission, transfer and cancellation.
 //!
 //! Every unit writes the same fixed output basename in a private job
-//! directory. Only Metal retains its factory probe process for more units
-//! of one offer. Any failed proof, malformed task, unsupported scene, wrong
-//! backend or oversized frame is an error; the parent discards the scratch.
+//! directory. Metal retains its factory probe process for more units of one
+//! offer. A Windows GPU child started with `--reply` keeps its first sealed
+//! unit's scene and recipe for more units of that offer; its factory probe
+//! stays single use. Any failed proof, malformed task, unsupported scene,
+//! wrong backend or oversized frame is an error; the parent discards the
+//! scratch.
 
 use anyhow::{Context, Result, anyhow, bail};
 use ba_commands::blend_digest;
@@ -32,9 +35,19 @@ pub(super) struct Task {
     /// Only the local launcher constructs the fixed factory-scene probe.
     #[serde(default)]
     pub probe: bool,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     #[serde(default)]
     pub retain: bool,
+}
+
+/// The one bounded receipt a retained child writes after each committed frame.
+#[cfg(any(target_os = "macos", windows, test))]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Done {
+    pub unit: Unit,
+    pub started_us: u64,
+    pub ended_us: u64,
 }
 
 impl Task {
@@ -63,8 +76,9 @@ impl Task {
                 recipe_index: 0,
             },
             probe: true,
-            #[cfg(target_os = "macos")]
-            retain: device == Device::Metal,
+            // A Windows factory probe is single use; only Metal keeps its probe.
+            #[cfg(any(target_os = "macos", windows))]
+            retain: cfg!(target_os = "macos") && device == Device::Metal,
         }
     }
 }
@@ -173,14 +187,19 @@ fn only_gpu_factory_kernel_errors_advance_candidates() {
     );
 }
 
-/// Read the initial task and render it. A retained Metal probe can then
-/// acknowledge more units of its one sealed offer.
-pub(super) fn serve() -> Result<()> {
+/// Read the initial task and render it. A retained Metal probe, or a
+/// Windows GPU child given a reply pipe, can then acknowledge more units of
+/// its one sealed offer.
+pub(super) fn serve(reply: Option<&str>) -> Result<()> {
     // Containment is proved before Blender, its plugins, drivers or any file
     // from the bundle can run. The child never relaxes this if a proof fails.
     #[cfg(target_os = "linux")]
     platform::prove()?;
     let prepared = platform::prepare_outputs()?;
+    #[cfg(windows)]
+    let retained = reply.map(windows::Control::open).transpose()?;
+    #[cfg(not(windows))]
+    anyhow::ensure!(reply.is_none(), "no retained reply pipe on this platform");
 
     let mut stdin = std::io::stdin().lock();
     let task: Task = ba_protocol::read_frame_with_limit(&mut stdin, TASK_BYTES)
@@ -188,6 +207,8 @@ pub(super) fn serve() -> Result<()> {
         .ok_or_else(|| anyhow!("render child received no task"))?;
     let dimensions = validate_task(&task)?;
     drop(stdin);
+    #[cfg(windows)]
+    windows::first(&task, retained.is_some())?;
     #[cfg(target_os = "macos")]
     let control = metal::start()?;
     if task.recipe.device == Device::Cpu {
@@ -251,7 +272,7 @@ pub(super) fn serve() -> Result<()> {
     }
     ensure_backend(&engine, task.recipe).map_err(backend)?;
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     let started = super::timestamp_us();
     let bound = expected_digest
         .as_ref()
@@ -272,7 +293,131 @@ pub(super) fn serve() -> Result<()> {
     if task.retain {
         return control.finish(&engine, &prepared, &task, started);
     }
+    #[cfg(windows)]
+    if let Some(control) = retained {
+        let (bundle, _) = expected_digest.as_ref().context("missing sealed scene")?;
+        return control.finish(&engine, &prepared, bundle, &task, started);
+    }
     Ok(())
+}
+
+/// A Windows GPU child started with `--reply`. Its scene was opened, checked
+/// and reload-verified once for the first unit. No later task can open
+/// another scene, change the recipe, select a path or start a process; the
+/// task pipe only carries the next unit of the same sealed job.
+#[cfg(windows)]
+mod windows {
+    use super::*;
+    use anyhow::ensure;
+    use std::{fs, io::Read};
+
+    pub(super) struct Control {
+        replies: fs::File,
+    }
+
+    /// The first task must match how the launcher started this child.
+    pub(super) fn first(task: &Task, retained: bool) -> Result<()> {
+        ensure!(
+            task.retain == retained
+                && (!retained || (!task.probe && task.recipe.device != Device::Cpu)),
+            "invalid retained task"
+        );
+        Ok(())
+    }
+
+    impl Control {
+        pub(super) fn open(value: &str) -> Result<Self> {
+            Ok(Self {
+                replies: ba_farm::sandbox::windows::child_reply(value)?,
+            })
+        }
+
+        pub(super) fn finish(
+            mut self,
+            engine: &BlenderEngine,
+            prepared: &platform::Prepared,
+            bundle: &Bundle,
+            first: &Task,
+            started: u64,
+        ) -> Result<()> {
+            self.reply(first.unit, started)?;
+            let mut stdin = std::io::stdin().lock();
+            loop {
+                // EOF is the launcher retiring this lane; it also kills the job.
+                let Some(task) = next(&mut stdin)? else {
+                    return Ok(());
+                };
+                let dimensions = validate_task(&task)?;
+                super::retained_next(first, &task)?;
+                fs::remove_dir_all(prepared.scratch())?;
+                fs::create_dir(prepared.scratch())?;
+                let started = super::super::timestamp_us();
+                let bound = bundle.bind(engine, task.unit.frame, prepared.scratch())?;
+                let png = render_farm_unit(engine, task.recipe, task.unit, prepared.scratch())
+                    .map_err(|e| anyhow!("farm render failed: {e}"))?;
+                bound.finish()?;
+                if !matches!(blender_sys::cycles_kernels_state(), "none" | "ready") {
+                    bail!("Cycles kernels not ready");
+                }
+                validate_frame(&png, dimensions)?;
+                prepared.write_frame(&png)?;
+                self.reply(task.unit, started)?;
+            }
+        }
+
+        fn reply(&mut self, unit: Unit, started_us: u64) -> Result<()> {
+            ba_protocol::write_frame_with_limit(
+                &mut self.replies,
+                &super::Done {
+                    unit,
+                    started_us,
+                    ended_us: super::super::timestamp_us(),
+                },
+                TASK_BYTES,
+            )?;
+            Ok(())
+        }
+    }
+
+    fn next(stdin: &mut impl Read) -> Result<Option<Task>> {
+        Ok(ba_protocol::read_frame_with_limit(stdin, TASK_BYTES)?)
+    }
+}
+
+/// A later unit on a retained child: never a probe, always flagged retained,
+/// and exactly the first unit's recipe (so the same device and dimensions).
+#[cfg(any(windows, all(test, target_os = "macos")))]
+fn retained_next(first: &Task, task: &Task) -> Result<()> {
+    if task.probe || first.probe || !task.retain || task.recipe != first.recipe {
+        bail!("invalid retained task");
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn retained_units_keep_the_first_sealed_recipe() {
+    let mut first = Task::probe(Device::Optix);
+    first.probe = false;
+    first.retain = true;
+    let mut next = first.clone();
+    next.unit.ordinal = 1;
+    next.unit.frame = 2;
+    assert!(retained_next(&first, &next).is_ok());
+    let changes: [fn(&mut Task); 6] = [
+        |t| t.probe = true,
+        |t| t.retain = false,
+        |t| t.recipe.samples += 1,
+        |t| t.recipe.device = Device::Cuda,
+        |t| t.recipe.width += 1,
+        |t| t.recipe.percentage = 50,
+    ];
+    for change in changes {
+        let mut task = next.clone();
+        change(&mut task);
+        assert!(retained_next(&first, &task).is_err());
+    }
+    assert!(retained_next(&Task::probe(Device::Optix), &next).is_err());
 }
 
 /// The only long-lived lane is a Metal child, since compiling a cold
@@ -379,7 +524,7 @@ mod metal {
         fn reply(&mut self, unit: Unit, started_us: u64) -> Result<()> {
             ba_protocol::write_frame_with_limit(
                 &mut self.replies,
-                &super::super::metal::Done {
+                &super::Done {
                     unit,
                     started_us,
                     ended_us: super::super::timestamp_us(),
