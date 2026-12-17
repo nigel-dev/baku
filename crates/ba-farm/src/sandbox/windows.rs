@@ -24,6 +24,8 @@
 //! handle: the write end of a private reply pipe. It renders further units of its one sealed
 //! scene. Each frame is returned by [`Job::take_frame`] as bytes, read through a handle that
 //! denies write sharing and deleted through that same handle. Nothing is copied to the caller.
+//! [`Job::health`] re-reads the certified limits and reports a child that exited (by its process
+//! handle, not its pipes) or is near its CPU or memory budget; such a child is never reused.
 
 use std::ffi::{OsString, c_void};
 use std::fs::File;
@@ -779,6 +781,24 @@ fn cpu_headroom(total_user_100ns: i64) -> bool {
     total_user_100ns >= 0 && total_user_100ns.saturating_mul(2) < CPU_TIME_LIMIT_100NS
 }
 
+/// The job's committed-memory high-water mark must stay below 7/8 of its certified limit. A
+/// lane that came closer could fail its next allocation mid-render; it is replaced instead.
+fn memory_headroom(peak: usize, limit: usize) -> bool {
+    (peak as u128) * 8 < (limit as u128) * 7
+}
+
+/// Between units, only a [`Health::Ready`] retained child may take another one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Health {
+    /// Running, with CPU and memory headroom for another unit.
+    Ready,
+    /// Running, but its certified CPU or memory budget is nearly spent.
+    Spent,
+    /// Exited, killed or never started. `spent` reports a nearly exhausted budget, so a caller
+    /// can tell a budget-related close from a failed unit. Neither is a successful unit.
+    Exited { spent: bool },
+}
+
 fn ensure_job_limits(
     memory_limit: usize,
     limits: &jobapi::JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
@@ -1114,6 +1134,8 @@ pub struct Job {
     /// Read end of a retained child's reply pipe until [`Job::resume`] hands it out.
     replies: Option<f::HANDLE>,
     retained: bool,
+    /// The certified job memory limit, rechecked before each retained unit.
+    memory_limit: usize,
     root: PathBuf,
     private_out: PathBuf,
     output: PathBuf,
@@ -1330,6 +1352,7 @@ impl Job {
             stdin: Some(stdin_write.take()),
             replies: replies.map(Owned::take),
             retained: retain,
+            memory_limit,
             root,
             private_out: staged.out,
             output: output.to_path_buf(),
@@ -1627,17 +1650,36 @@ impl Job {
         Ok(channel)
     }
 
-    /// Whether a resumed retained child is still running with at least half of the job's
-    /// certified user-CPU budget left. Anything else must be killed, never extended.
-    pub fn reusable(&self) -> Result<bool> {
+    /// Whether the child process is still running, independent of its pipes: a descendant
+    /// holding a pipe handle cannot make a dead child look alive.
+    pub fn running(&self) -> bool {
+        // SAFETY: the process handle is live until drop.
+        self.started
+            && self.exit.is_none()
+            && unsafe { thr::WaitForSingleObject(self.process, 0) } == f::WAIT_TIMEOUT
+    }
+
+    /// A retained child's state against its certified limits, which are re-read and must be
+    /// unchanged. Budgets are only ever spent, never extended.
+    pub fn health(&self) -> Result<Health> {
         if !self.retained || !self.started || self.exit.is_some() {
-            return Ok(false);
+            return Ok(Health::Exited { spent: false });
         }
-        // SAFETY: the process handle is live.
-        if unsafe { thr::WaitForSingleObject(self.process, 0) } != f::WAIT_TIMEOUT {
-            return Ok(false);
-        }
-        Ok(cpu_headroom(accounting(self.job)?.TotalUserTime))
+        let limits = job_limits(self.job)?;
+        ensure_job_limits(self.memory_limit, &limits)?;
+        let spent = !cpu_headroom(accounting(self.job)?.TotalUserTime)
+            || !memory_headroom(limits.PeakJobMemoryUsed, limits.JobMemoryLimit);
+        Ok(match (self.running(), spent) {
+            (true, false) => Health::Ready,
+            (true, true) => Health::Spent,
+            (false, spent) => Health::Exited { spent },
+        })
+    }
+
+    /// Whether a resumed retained child may take another unit ([`Health::Ready`]). Anything
+    /// else must be killed and replaced.
+    pub fn reusable(&self) -> Result<bool> {
+        Ok(self.health()? == Health::Ready)
     }
 
     /// Reads and removes the retained child's private `frame.png`.
@@ -2464,6 +2506,29 @@ mod tests {
             }
             let mut body = vec![0; u32::from_be_bytes(len) as usize];
             input.read_exact(&mut body).expect("task body");
+            if body == b"orphan" {
+                // A descendant keeps the reply pipe open while this child exits unanswered.
+                // SAFETY: the handle is owned by `replies`.
+                assert_ne!(
+                    unsafe {
+                        f::SetHandleInformation(
+                            replies.as_raw_handle(),
+                            f::HANDLE_FLAG_INHERIT,
+                            f::HANDLE_FLAG_INHERIT,
+                        )
+                    },
+                    0
+                );
+                let exe = std::env::current_exe().expect("current executable");
+                let _descendant = std::process::Command::new(exe)
+                    .args(["--ignored", GRANDCHILD_FILTER, "--test-threads=1"])
+                    .spawn()
+                    .expect("spawn the contained grandchild");
+                assert!(wait_until(std::time::Duration::from_secs(30), || {
+                    out.join("descendant-ready").is_file()
+                }));
+                std::process::exit(0);
+            }
             let mut payload = png_header();
             payload.extend_from_slice(&body);
             let mut frame = std::fs::OpenOptions::new()
@@ -2490,6 +2555,17 @@ mod tests {
         assert!(!cpu_headroom(CPU_TIME_LIMIT_100NS / 2));
         assert!(!cpu_headroom(-1));
         assert!(!cpu_headroom(i64::MAX));
+    }
+
+    #[test]
+    fn retained_lane_is_replaced_near_its_memory_limit() {
+        let limit = crate::sandbox::render_memory_limit(1 << 30) as usize;
+        assert!(memory_headroom(0, limit));
+        assert!(memory_headroom(limit / 8 * 7 - 1, limit));
+        assert!(!memory_headroom(limit / 8 * 7 + 8, limit));
+        assert!(!memory_headroom(limit, limit));
+        assert!(!memory_headroom(usize::MAX, limit));
+        assert!(!memory_headroom(0, 0));
     }
 
     #[test]
@@ -2538,7 +2614,8 @@ mod tests {
             let frame = job.take_frame().expect("the unit frame");
             assert!(frame.ends_with(unit), "wrong frame for {unit:?}");
             assert!(job.take_frame().is_err(), "a frame is returned once");
-            assert!(job.reusable().unwrap());
+            assert_eq!(job.health().unwrap(), Health::Ready);
+            assert!(job.running() && job.reusable().unwrap());
         }
         assert!(
             std::fs::read_dir(&fixture.output).unwrap().next().is_none(),
@@ -2550,8 +2627,20 @@ mod tests {
             job.take_frame().is_err(),
             "a frame with a live writer handle is refused"
         );
-        job.kill().expect("kill the retained job");
+        // The child exits while a descendant holds the reply pipe: no EOF arrives, but the
+        // process handle reports the exit and only the job kill closes the pipe.
+        send(&mut channel, b"orphan");
+        assert!(
+            wait_until(std::time::Duration::from_secs(30), || {
+                !job.running() && active_processes(job.job).unwrap_or(0) == 1
+            }),
+            "the child did not exit leaving one descendant"
+        );
+        assert!(matches!(job.health().unwrap(), Health::Exited { .. }));
         assert!(!job.reusable().unwrap());
+        job.kill().expect("kill the retained job");
+        assert!(!job.running() && !job.reusable().unwrap());
+        assert_eq!(job.health().unwrap(), Health::Exited { spent: false });
         assert_eq!(active_processes(job.job).unwrap(), 0);
         let mut rest = [0u8; 1];
         assert!(

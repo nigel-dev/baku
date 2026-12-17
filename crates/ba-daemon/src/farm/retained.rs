@@ -8,8 +8,10 @@
 //! same sealed scene and recipe. Each unit is admitted separately (GPU slot
 //! charged to the child); the residency permit stays with the lane. All
 //! decisions are made here, outside the boundary. Any failure, malformed
-//! receipt or frame, cancellation, timeout, pressure, spent CPU budget,
-//! idle limit or offer end kills the whole job.
+//! receipt or frame, child exit, cancellation, timeout, pressure, nearly
+//! spent CPU or memory budget, idle limit or offer end kills the whole job.
+//! A reused lane that dies at its budget yields the unit instead of failing
+//! it; a cold lane's failure is reported as before.
 use super::child::Done;
 use std::{
     collections::VecDeque,
@@ -232,6 +234,36 @@ fn dimensions(png: &[u8], recipe: ba_farm::Recipe) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// How a unit's exchange with its child ended.
+#[cfg(any(windows, test))]
+enum Exchange {
+    Done(Done),
+    /// Cancellation or permit pressure.
+    Stopped,
+    /// No valid receipt: the pipe failed or the child exited.
+    Lost(anyhow::Error),
+}
+
+/// The result of a unit that did not finish. A reused lane (it served
+/// earlier units of this offer) that lost its child at its certified budget
+/// yields; it is never a success. Everything else fails as before.
+#[cfg(any(windows, test))]
+fn unfinished<T>(
+    outcome: anyhow::Result<Exchange>,
+    exhausted: bool,
+    served: u32,
+) -> anyhow::Result<Option<T>> {
+    match outcome {
+        Ok(Exchange::Stopped) => Ok(None),
+        Ok(Exchange::Lost(_)) if exhausted && served > 0 => Ok(None),
+        Ok(Exchange::Lost(error)) | Err(error) => Err(error),
+        Ok(Exchange::Done(done)) => Err(anyhow::anyhow!(
+            "unchecked retained receipt for frame {}",
+            done.unit.frame
+        )),
+    }
+}
+
 #[cfg(windows)]
 pub(super) use native::{Context, Lane};
 
@@ -241,7 +273,7 @@ mod native {
     use anyhow::{Context as _, Result, anyhow, ensure};
     use ba_farm::{
         CancellationToken, Device, Recipe,
-        sandbox::windows::{Channel, Job},
+        sandbox::windows::{Channel, Health, Job},
     };
     use ba_protocol::BaConfig;
     use ba_supervisor::{Permit, gpu_slot};
@@ -274,6 +306,8 @@ mod native {
         permit: Permit,
         scene: Arc<tempfile::TempPath>,
         recipe: Recipe,
+        /// Units completed on this child.
+        served: u32,
         _scratch: tempfile::TempDir,
     }
 
@@ -328,6 +362,7 @@ mod native {
                 permit,
                 scene: scene.clone(),
                 recipe,
+                served: 0,
                 _scratch: scratch,
             };
             // The suspended child never runs if the lease ended during staging.
@@ -342,7 +377,8 @@ mod native {
             Arc::ptr_eq(&self.scene, scene) && self.recipe == recipe
         }
 
-        /// `Ok(None)` is local priority, cancellation or pressure. On every
+        /// `Ok(None)` is local priority, cancellation, pressure or a reused
+        /// lane that ran out of budget (a yield, never a success). On every
         /// result but success the job is already dead when this returns.
         async fn unit(
             &mut self,
@@ -377,43 +413,62 @@ mod native {
                 })();
                 (channel, result)
             });
-            let permit = &self.permit;
-            let pressure = async {
-                loop {
-                    tokio::time::sleep(POLL).await;
-                    if permit.requested() || permit.contended() {
-                        break;
+            // The process handle, not the pipe, decides whether the child
+            // lives: a descendant holding the reply handle cannot stall this.
+            let mut tick = tokio::time::interval(POLL);
+            let deadline = tokio::time::sleep(UNIT_LIMIT);
+            tokio::pin!(deadline);
+            let result = loop {
+                tokio::select! {
+                    biased;
+                    _ = stop.cancelled() => break Ok(Exchange::Stopped),
+                    _ = tick.tick() => {
+                        if self.pressure() {
+                            break Ok(Exchange::Stopped);
+                        }
+                        if !self.job.running() {
+                            break Ok(Exchange::Lost(anyhow!("render child exited without a receipt")));
+                        }
                     }
+                    _ = &mut deadline => break Err(anyhow!("retained render timeout")),
+                    joined = &mut exchange => break Ok(match joined {
+                        Ok((channel, Ok(done))) => {
+                            self.channel = Some(channel);
+                            Exchange::Done(done)
+                        }
+                        Ok((_, Err(error))) => Exchange::Lost(error),
+                        Err(error) => Exchange::Lost(error.into()),
+                    }),
                 }
             };
-            let result = tokio::select! {
-                biased;
-                _ = stop.cancelled() => Ok(None),
-                _ = pressure => Ok(None),
-                _ = tokio::time::sleep(UNIT_LIMIT) => Err(anyhow!("retained render timeout")),
-                joined = &mut exchange => match joined {
-                    Ok((channel, Ok(done))) => {
-                        self.channel = Some(channel);
-                        Ok(Some(done))
-                    }
-                    Ok((_, Err(error))) => Err(error),
-                    Err(error) => Err(error.into()),
-                },
+            // A receipt from a child that then died (for example at a job
+            // limit) is not a successful unit.
+            let result = match result {
+                Ok(Exchange::Done(_)) if !self.job.running() => Ok(Exchange::Lost(anyhow!(
+                    "render child exited after its receipt"
+                ))),
+                other => other,
             };
             let done = match result {
-                Ok(Some(done)) => done,
+                Ok(Exchange::Done(done)) => done,
                 other => {
+                    // Classify before the kill, which ends the job's accounting.
+                    let exhausted = matches!(
+                        self.job.health(),
+                        Ok(Health::Spent | Health::Exited { spent: true })
+                    );
                     // Killing the job breaks the reply pipe, which ends the
                     // detached exchange. The slot is released only after.
                     self.job.kill()?;
                     drop(slot);
-                    return other.map(|_| None);
+                    return unfinished(other, exhausted, self.served);
                 }
             };
             drop(slot);
             receipt(task.unit, &done)?;
             let png = self.job.take_frame()?;
             dimensions(&png, task.recipe)?;
+            self.served += 1;
             Ok(Some((png, done)))
         }
     }
@@ -448,6 +503,13 @@ mod native {
                 },
             };
             match lane.unit(&cx, &task, &stop).await {
+                // A completed unit on a child that is now near its budget is
+                // kept; the child is not.
+                Ok(Some((png, done))) if !lane.reusable() => {
+                    self.record(done);
+                    super::stop(lane).await;
+                    Ok(Some(png))
+                }
                 Ok(Some((png, done))) => {
                     self.record(done);
                     let Context {
@@ -674,6 +736,32 @@ mod tests {
         assert_eq!(new.stopped.load(Ordering::SeqCst), 0);
         pool.retire().await;
         assert_eq!(new.stopped.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn only_a_reused_lane_at_its_budget_yields_a_lost_unit() {
+        let lost = || Ok(Exchange::Lost(anyhow::anyhow!("pipe closed")));
+        let yields = |outcome, exhausted, served| {
+            matches!(unfinished::<()>(outcome, exhausted, served), Ok(None))
+        };
+        assert!(yields(Ok(Exchange::Stopped), false, 0));
+        assert!(yields(lost(), true, 1));
+        assert!(
+            !yields(lost(), true, 0),
+            "a cold lane's failure is reported"
+        );
+        assert!(!yields(lost(), false, 3), "an ordinary failure is reported");
+        assert!(!yields(Err(anyhow::anyhow!("timeout")), true, 3));
+        let done = Done {
+            unit: Unit {
+                ordinal: 0,
+                frame: 1,
+                recipe_index: 0,
+            },
+            started_us: 1,
+            ended_us: 2,
+        };
+        assert!(!yields(Ok(Exchange::Done(done)), true, 3));
     }
 
     #[test]

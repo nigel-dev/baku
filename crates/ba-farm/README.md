@@ -73,8 +73,10 @@ verifies the sealed scene once, then renders later units of the same
 scene and recipe; each unit is admitted separately and returns one
 bounded receipt and frame. The whole job is killed at the end of the
 offer, on cancellation, disconnect, local priority or residency pressure,
-a failed or invalid unit, two idle minutes, or after half its CPU-time
-budget, when the next unit starts a fresh child.
+a failed or invalid unit, a child exit, two idle minutes, after half its
+CPU-time budget or above 7/8 of its memory limit; the next unit starts a
+fresh child. A reused child that dies at its job limit yields its unit
+rather than failing it.
 
 The supported input is an uncompressed exact copy and its referenced fluid
 samples (64 GiB combined). The exporter checks live RNA, packed state, the native BPath walk

@@ -9,8 +9,9 @@
 //! Every unit writes the same fixed output basename in a private job
 //! directory. Metal retains its factory probe process for more units of one
 //! offer. A Windows GPU child started with `--reply` keeps its first sealed
-//! unit's scene and recipe for more units of that offer; its factory probe
-//! stays single use. Any failed proof, malformed task, unsupported scene,
+//! unit's scene and recipe for more units of that offer, each in a fresh
+//! scratch directory; its factory probe stays single use. Any failed proof,
+//! malformed task, unsupported scene,
 //! wrong backend or oversized frame is an error; the parent discards the
 //! scratch.
 
@@ -341,7 +342,10 @@ mod windows {
             started: u64,
         ) -> Result<()> {
             self.reply(first.unit, started)?;
+            let output = prepared.scratch().parent().context("missing output")?;
+            let mut stale = Scratch::new(prepared.scratch());
             let mut stdin = std::io::stdin().lock();
+            let mut count = 0;
             loop {
                 // EOF is the launcher retiring this lane; it also kills the job.
                 let Some(task) = next(&mut stdin)? else {
@@ -349,11 +353,11 @@ mod windows {
                 };
                 let dimensions = validate_task(&task)?;
                 super::retained_next(first, &task)?;
-                fs::remove_dir_all(prepared.scratch())?;
-                fs::create_dir(prepared.scratch())?;
+                count += 1;
+                let scratch = stale.next(output, count)?;
                 let started = super::super::timestamp_us();
-                let bound = bundle.bind(engine, task.unit.frame, prepared.scratch())?;
-                let png = render_farm_unit(engine, task.recipe, task.unit, prepared.scratch())
+                let bound = bundle.bind(engine, task.unit.frame, &scratch)?;
+                let png = render_farm_unit(engine, task.recipe, task.unit, &scratch)
                     .map_err(|e| anyhow!("farm render failed: {e}"))?;
                 bound.finish()?;
                 if !matches!(blender_sys::cycles_kernels_state(), "none" | "ready") {
@@ -381,6 +385,75 @@ mod windows {
 
     fn next(stdin: &mut impl Read) -> Result<Option<Task>> {
         Ok(ba_protocol::read_frame_with_limit(stdin, TASK_BYTES)?)
+    }
+
+    /// Per-unit scratch. Windows cannot delete a file Blender still holds
+    /// (such as a previous frame's VDB), so each unit gets a new, empty
+    /// directory that `create_dir` refuses to reuse. Earlier ones are removed
+    /// as soon as they can be; a few still-locked ones may wait for the job
+    /// teardown, which removes the whole private tree.
+    struct Scratch(Vec<std::path::PathBuf>);
+
+    /// More locked scratch directories than this ends the lane.
+    const STALE: usize = 2;
+
+    impl Scratch {
+        fn new(first: &std::path::Path) -> Self {
+            Self(vec![first.to_path_buf()])
+        }
+
+        fn next(&mut self, output: &std::path::Path, count: u64) -> Result<std::path::PathBuf> {
+            self.0.retain(|dir| match fs::remove_dir_all(dir) {
+                Ok(()) => false,
+                Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+            });
+            ensure!(
+                self.0.len() <= STALE,
+                "earlier unit scratch is still in use"
+            );
+            let dir = output.join(format!("pixels-{count}"));
+            fs::create_dir(&dir)?;
+            self.0.push(dir.clone());
+            Ok(dir)
+        }
+    }
+
+    #[test]
+    fn each_unit_gets_fresh_scratch_and_locked_dirs_are_bounded() {
+        use std::os::windows::fs::OpenOptionsExt;
+        // No sharing, like a file Blender keeps open: it cannot be deleted.
+        let hold = |path: std::path::PathBuf| {
+            fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .share_mode(0)
+                .open(path)
+                .unwrap()
+        };
+        let root = tempfile::tempdir().unwrap();
+        let first = root.path().join("pixels");
+        fs::create_dir(&first).unwrap();
+        fs::write(first.join("frame.vdb"), b"old").unwrap();
+        let mut scratch = Scratch::new(&first);
+        let one = scratch.next(root.path(), 1).unwrap();
+        assert!(!first.exists(), "the first unit's scratch is removed");
+        assert!(fs::read_dir(&one).unwrap().next().is_none());
+        let held = hold(one.join("held.vdb"));
+        let two = scratch.next(root.path(), 2).unwrap();
+        assert!(one.exists(), "a locked directory is kept for teardown");
+        assert!(fs::read_dir(&two).unwrap().next().is_none());
+        let _two = hold(two.join("held.vdb"));
+        let three = scratch.next(root.path(), 3).unwrap();
+        let _three = hold(three.join("held.vdb"));
+        assert!(
+            scratch.next(root.path(), 4).is_err(),
+            "too many locked directories end the lane"
+        );
+        drop(held);
+        assert!(
+            scratch.next(root.path(), 3).is_err(),
+            "an existing directory name is never reused"
+        );
     }
 }
 
@@ -420,10 +493,12 @@ fn retained_units_keep_the_first_sealed_recipe() {
     assert!(retained_next(&Task::probe(Device::Optix), &next).is_err());
 }
 
-/// The only long-lived lane is a Metal child, since compiling a cold
+/// A Metal child is retained from its factory probe, since compiling a cold
 /// Metal library can take minutes. It can transition once from the bundled
-/// reference scene to a single sealed job. No second open, recipe change,
-/// new path or arbitrary daemon invocation is possible on this channel.
+/// reference scene to a single sealed job. (A Windows GPU child is instead
+/// retained from its first sealed unit; see `windows` above.) No second
+/// open, recipe change, new path or arbitrary daemon invocation is possible
+/// on either channel.
 #[cfg(target_os = "macos")]
 mod metal {
     use super::*;
