@@ -357,7 +357,10 @@ farm
   mean channel difference <= 2 and p99.99 <= 32 (8-bit). strict uses max <= 32 instead;
   off skips comparison for trusted fleets. See ba status → farm.jobs[].calibration.
   External Baku Fluid and OpenVDB sequences travel with the scene (see physics).
-  Pack other external assets; stills, previews and bakes stay local.
+  Pack other external assets. Previews and bakes stay local. Stills default to local.
+  ba render.frame --farm remote --frame 12 offers one whole Cycles PNG to a paired worker.
+  Use the scene camera and device. No local comparison runs, even for a different GPU.
+  Check farm.rendered_on and farm_ineligibility for local fallback.
 
 physics
   Start with ba fluid presets or ba.fluid.presets() instead of a custom harness.

@@ -206,6 +206,11 @@ impl Scheduler {
         self.slots[ordinal as usize].attempts < MAX_ATTEMPTS - 1
     }
 
+    /// Some unit has been leased at least once.
+    pub(crate) fn attempted(&self) -> bool {
+        self.slots.iter().any(|slot| slot.attempts > 0)
+    }
+
     pub(crate) fn can_delegate(&self) -> bool {
         self.queue.front().is_some_and(|&n| self.delegable(n))
     }

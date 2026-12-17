@@ -125,7 +125,7 @@ fn with_render_status(mut spec: CommandSpec) -> CommandSpec {
         }
         if matches!(
             spec.name.as_str(),
-            "render.contact_sheet" | "render.sequence"
+            "render.frame" | "render.contact_sheet" | "render.sequence"
         ) {
             props.insert("farm_ineligibility".into(), serde_json::json!({
                 "type":"object",

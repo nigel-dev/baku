@@ -164,6 +164,7 @@ fn sequence(device: Device) -> Result<()> {
         recipe,
         frames: vec![-2, 0, 2, 4, 6, 8],
         chunk_size: 1,
+        placement: Default::default(),
     };
     let generation = [3; 16];
     let net = Network {

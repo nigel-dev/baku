@@ -376,6 +376,12 @@ pub fn specs() -> Vec<CommandSpec> {
                     "bloom": bloom_schema(),
                     "film_transparent": {"type": "boolean", "description": "Transparent-film override."},
                     "device": device_schema(),
+                    "farm": {
+                        "type": "string",
+                        "enum": ["local", "remote"],
+                        "default": "local",
+                        "description": "remote: offer this still to a paired farm worker first; this machine renders it if no worker takes it in time or the worker fails. Only preset scene Cycles stills of the saved scene with 8-bit RGB/RGBA PNG output and a scene camera; any engine, camera, view, film_transparent, bloom, device or simplify_subdiv override renders locally with farm_ineligibility. width, height, percentage, samples, frame, path, attach and reference work. No shared-frame pixel comparison is made: remote accepts any worker the farm's trust, release and mixed-profile policy admits, and warns when its profile differs. Result farm says who rendered it."
+                    },
                     "attach": {
                         "type": "string",
                         "enum": ["full", "small", "none"],
@@ -410,6 +416,21 @@ pub fn specs() -> Vec<CommandSpec> {
                     "displayWindow": {"type":"array","items":{"type":"integer"},"minItems":4,"maxItems":4,"description":"OPEN_EXR: inclusive display bounds [xmin,ymin,xmax,ymax] in file coordinates."},
                     "sha256": {"type":"string","pattern":"^[0-9a-f]{64}$","description":"OPEN_EXR: SHA-256 digest of the file bytes."},
                     "reference": reference_result(),
+                    "farm": {
+                        "type": "object",
+                        "description": "farm remote only: where the still rendered.",
+                        "properties": {
+                            "requested": {"type": "string", "enum": ["remote"]},
+                            "rendered_on": {"type": "string", "enum": ["worker", "home"], "description": "worker, or this machine (home)."},
+                            "worker": {"type": "string", "description": "The worker's public endpoint id."},
+                            "device": {"type": "string", "description": "Cycles backend that rendered the still."},
+                            "profile": {"type": "string", "enum": ["exact", "mixed"], "description": "Whether the worker's certified render profile equals this machine's."},
+                            "pixel_comparison": {"type": "boolean", "description": "Always false: no shared frame was compared."},
+                            "dispatched": {"type": "boolean", "description": "Home only: the farm ran the still and home rendered it after the worker could not."}
+                        },
+                        "required": ["requested", "rendered_on", "device"],
+                        "additionalProperties": false
+                    },
                 }),
             ),
             examples: vec![

@@ -84,8 +84,27 @@ and reload identity. Other external assets, linked libraries, simulations, scene
 actions, dirty image data or unsafe output nodes stay local. Pack external
 assets before retrying. The supported output is 8-bit RGB/RGBA PNG, up to
 64 MP and 256 MiB. Small previews, explicit per-cell camera overrides, shader
-warmups, image-only sheets, stills, other engines and bakes keep the existing
+warmups, image-only sheets, other engines and bakes keep the existing
 local path. Missing eligible sheet cells retain their order and duplicates.
+
+Stills default to local. To offer **one whole frame** to a paired worker:
+
+```sh
+ba --session dolly render.frame --farm remote --frame 73 --samples 32 --path /absolute/still.png
+```
+
+Use the scene's Cycles engine, device and camera, with 8-bit RGB/RGBA PNG
+output, no border and no multiview. Frame, size and sample overrides work.
+Per-call camera, view, engine, explicit GPU/CPU, transparent film, bloom or
+simplification overrides keep the render local. A one-frame `render.sequence`
+still runs locally. This mode does not split a frame between devices.
+
+Home does not render a comparison frame. The usual session grant, ABI and
+profile policy apply; a different profile produces a warning because no
+pixel comparison was made. Check `farm.rendered_on` (`worker` or `home`)
+and `device` in the result. If no eligible worker takes the job in time or
+the worker returns a failed unit, home can render it instead. See
+`farm_ineligibility` for the reason. Cancellation does not trigger fallback.
 
 For `render.sequence`, `.bfluid` means **Baku Fluid**. On a mesh object set
 `baku_fluid_sequence_dir` to `//take` and `baku_fluid_layer` to `liquid`,

@@ -53,5 +53,6 @@ pub fn sequence(frames: Vec<i32>) -> RunSpec {
         },
         frames,
         chunk_size: 1,
+        placement: Default::default(),
     }
 }

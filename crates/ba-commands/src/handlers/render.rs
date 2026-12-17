@@ -2506,6 +2506,75 @@ fn frame_files(
     })
 }
 
+/// Why `farm: remote` cannot render this still from the sealed scene as it is: a preview
+/// preset, a per-call override or an output other than PNG. Checked before any export.
+#[cfg(feature = "farm")]
+fn remote_still_blocker(
+    params: &Value,
+    preview: bool,
+    fallback: bool,
+    format: &str,
+) -> Option<&'static str> {
+    if preview {
+        return Some("preview");
+    }
+    if format != "PNG" {
+        return Some("png_settings");
+    }
+    let device = params["device"]
+        .as_str()
+        .is_some_and(|device| !device.eq_ignore_ascii_case("AUTO"));
+    let overridden = fallback
+        || device
+        || [
+            "engine",
+            "camera",
+            "view",
+            "film_transparent",
+            "bloom",
+            "simplify_subdiv",
+        ]
+        .iter()
+        .any(|key| !params[*key].is_null());
+    overridden.then_some("overrides")
+}
+
+#[cfg(feature = "farm")]
+#[test]
+fn remote_stills_refuse_per_call_differences_before_export() {
+    let blocker = |params: Value| remote_still_blocker(&params, false, false, "PNG");
+    assert_eq!(
+        blocker(json!({"frame": 3, "samples": 64, "width": 640})),
+        None
+    );
+    assert_eq!(blocker(json!({"device": "auto", "attach": "none"})), None);
+    for key in [
+        "engine",
+        "camera",
+        "view",
+        "film_transparent",
+        "bloom",
+        "simplify_subdiv",
+    ] {
+        assert_eq!(blocker(json!({key: 1})), Some("overrides"), "{key}");
+    }
+    assert_eq!(blocker(json!({"device": "CPU"})), Some("overrides"));
+    assert_eq!(
+        remote_still_blocker(&json!({}), true, false, "PNG"),
+        Some("preview")
+    );
+    assert_eq!(
+        remote_still_blocker(&json!({}), false, true, "PNG"),
+        Some("overrides")
+    );
+    for format in ["JPEG", "OPEN_EXR"] {
+        assert_eq!(
+            remote_still_blocker(&json!({}), false, false, format),
+            Some("png_settings")
+        );
+    }
+}
+
 /// Render one frame at scene or per-call settings, or as a small fast preview (preset). PNG
 /// outputs are re-encoded from raw pixels so the preview and stats need no extra render; other
 /// formats are written by Blender directly.
@@ -2518,6 +2587,16 @@ pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
     check_freestyle_script_supported(eng)?;
 
     let preset = get_str(params, "preset")?.unwrap_or("scene");
+    let remote = match get_str(params, "farm")?.unwrap_or("local") {
+        "local" => false,
+        "remote" => true,
+        other => {
+            return Err(invalid(
+                format!("Unknown farm placement '{other}'"),
+                "Use local (the default) or remote.",
+            ));
+        }
+    };
     let simplify_override = get_i32(params, "simplify_subdiv")?;
     if let Some(simplify) = simplify_override {
         check_range("simplify_subdiv", simplify, -1, 12)?;
@@ -2663,10 +2742,74 @@ pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
             )
         })?;
     }
+    // farm remote: offer the scene's own still to a paired worker first. Everything that makes
+    // this call differ from the saved scene, and every output but PNG, renders locally.
+    let mut farm_result = None;
+    let mut farm_warnings = Vec::new();
+    let mut farm_ineligibility = None;
+    #[cfg(feature = "farm")]
+    let still = if remote {
+        let mut report = farm::Report::default();
+        let blocker =
+            remote_still_blocker(params, preview.is_some(), fallback, &format).or_else(|| {
+                (auto_camera || rna_str(eng, "scene.camera").is_none()).then_some("auto_camera")
+            });
+        let still = match blocker {
+            Some(reason) => {
+                farm::still_stays_local(ctx, reason, &mut report);
+                None
+            }
+            None => farm::run_still(
+                ctx,
+                frame,
+                [width, height, percentage],
+                samples,
+                &mut report,
+            )?,
+        };
+        farm_warnings = report.warnings;
+        farm_ineligibility = report.ineligibility;
+        still
+    } else {
+        None
+    };
+    #[cfg(not(feature = "farm"))]
+    let still: Option<std::convert::Infallible> = None;
+    #[cfg(not(feature = "farm"))]
+    if remote {
+        farm_warnings.push("Rendered locally: this build has no render farm.".to_owned());
+        farm_ineligibility = Some(json!({"reason": "farm_unavailable"}));
+    }
     let mut exr_receipt = None;
     let border = window::border(eng);
     let crop = rna_bool(eng, "scene.render.use_crop_to_border") == Some(true);
-    let (image, render_ms, bytes, encoded) = if format == "PNG" {
+    #[cfg(feature = "farm")]
+    let rendered_remote = still.as_ref().and_then(|s| s.remote.clone());
+    // The farm ran this still, even if home rendered it after the worker could not.
+    let farm_dispatched = still.is_some();
+    let (image, render_ms, bytes, encoded) = if let Some(still) = still {
+        #[cfg(feature = "farm")]
+        {
+            // The unit is the native writer's checked 8-bit PNG; publish it exactly as the
+            // local path publishes its pixels.
+            let (width, height, data) = ba_imaging::decode_rgba8(&still.png).map_err(|e| {
+                CommandError::new(
+                    ErrorCode::BlenderError,
+                    format!("Could not decode the farm still: {e}"),
+                )
+                .with_hint("The still was verified before staging; retry the render.")
+            })?;
+            let image = RgbaImage {
+                width,
+                height,
+                data,
+            };
+            let (bytes, png) = image.write_png(&out, channels)?;
+            (image, still.render_ms, bytes, png)
+        }
+        #[cfg(not(feature = "farm"))]
+        match still {}
+    } else if format == "PNG" {
         let (image, res) = render_frame_rgba(
             eng,
             engine,
@@ -2835,13 +2978,36 @@ pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
     // Read before the overrides go away: device restores the scene's own device on drop.
     let (device_used, cpu_warning) =
         render_device_report(eng, &engine_name, params["device"].as_str());
+    // A worker's still reports the worker's backend; this machine's device did not render it.
+    #[cfg(feature = "farm")]
+    let (device_used, cpu_warning) = match &rendered_remote {
+        Some(receipt) => {
+            let (report, warning) = farm::still_report(receipt, &device_used);
+            farm_result = Some(report);
+            farm_warnings.extend(warning);
+            (receipt.device.backend().to_owned(), None)
+        }
+        None => (device_used, cpu_warning),
+    };
+    #[cfg(feature = "farm")]
+    let rendered_here = rendered_remote.is_none();
+    #[cfg(not(feature = "farm"))]
+    let rendered_here = true;
+    if remote && rendered_here {
+        farm_result = Some(json!({
+            "requested": "remote", "rendered_on": "home", "device": device_used,
+            "dispatched": farm_dispatched,
+        }));
+    }
     drop(_wireframe);
     drop(film);
     drop(camera);
     drop(view);
     drop(device);
-    let first_render_in_session = note_engine_render(&engine_name);
-    note_gpu_backend(eng);
+    let first_render_in_session = rendered_here && note_engine_render(&engine_name);
+    if rendered_here {
+        note_gpu_backend(eng);
+    }
 
     let mut result = json!({
         "path": out.to_string_lossy(),
@@ -2859,8 +3025,14 @@ pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
         "camera": camera_name,
         "camera_source": camera_source,
         "stats": stats,
-        "warnings": cpu_warning.iter().collect::<Vec<_>>(),
+        "warnings": cpu_warning.iter().chain(&farm_warnings).collect::<Vec<_>>(),
     });
+    if let Some(farm) = farm_result {
+        result["farm"] = farm;
+    }
+    if let Some(reason) = farm_ineligibility {
+        result["farm_ineligibility"] = reason;
+    }
     if auto_camera {
         result["auto_camera"] = json!(camera_name);
     }

@@ -129,13 +129,14 @@ pub fn signature(spec: &CommandSpec, budget: usize) -> String {
     names.sort_by_key(|(position, name)| {
         (
             !required.contains(name),
-            if spec.name == "render.contact_sheet" {
-                sheet_keys
+            match spec.name.as_str() {
+                "render.contact_sheet" => sheet_keys
                     .iter()
                     .position(|k| *k == name.as_str())
-                    .unwrap_or(usize::MAX)
-            } else {
-                0
+                    .unwrap_or(usize::MAX),
+                "render.frame" => usize::from(name.as_str() != "path"),
+                "render.sequence" => usize::from(name.as_str() != "out_dir"),
+                _ => 0,
             },
             !in_example.contains(name),
             *position,

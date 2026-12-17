@@ -14,7 +14,7 @@ use crate::{
     trust::Trust,
 };
 use anyhow::{Context, Result, bail, ensure};
-use ba_protocol::farm::RunSpec;
+use ba_protocol::farm::{Placement, RemoteReceipt, RunSpec};
 use iroh::{EndpointAddr, EndpointId, endpoint::Connection};
 use serde_json::{Value, json};
 use std::{
@@ -141,9 +141,20 @@ pub(crate) struct Run {
     pub started: Instant,
     pub local_frame: Option<i32>,
     contributors: BTreeMap<Hash, u32>,
+    /// A [`Placement::Remote`] run withholds its unit from home until this
+    /// deadline, unless no worker can take it or a worker already tried.
+    remote_until: Option<Instant>,
+    /// The worker that committed a [`Placement::Remote`] unit.
+    remote: Option<RemoteReceipt>,
 }
 
 impl Run {
+    /// Whether a worker gets this run's units first, without a shared-frame
+    /// comparison or a transfer estimate. Only an explicit one-unit request.
+    pub(crate) fn remote_first(&self) -> bool {
+        self.spec.placement == Placement::Remote
+    }
+
     /// Each new negotiated profile first computes the *same* reference
     /// ordinal as home. Its receipt is durable but in a disjoint journal
     /// namespace. It never advances public progress or replaces home pixels.
@@ -247,6 +258,7 @@ impl Run {
             "ineligibility":self.refusal, "last_committed_frame":self.last_committed,
             "home_frames":self.local_count,"lanes":lanes,
             "cycles":self.spec.recipe.device.backend(), "calibration":probes,"farm_calibration":self.spec.calibration,
+            "placement":self.spec.placement,
             "provenance":self.trace,
         })
     }
@@ -569,6 +581,8 @@ impl Home {
             "preview",
             "warmup",
             "cameras",
+            "overrides",
+            "auto_camera",
             "border",
             "multiview",
             "session_not_granted",
@@ -710,7 +724,9 @@ impl Home {
                     .frames
                     .iter()
                     .all(|frame| frame.unsigned_abs() <= 1_048_574)
-                && (1..=MAX_SCENE).contains(&scene.as_ref().len()),
+                && (1..=MAX_SCENE).contains(&scene.as_ref().len())
+                && (spec.placement == Placement::Shared
+                    || (spec.frames.len() == 1 && spec.recipe.product == crate::Product::Sequence)),
             "invalid run"
         );
         if !(self.0.check)(&spec.session, generation)
@@ -737,10 +753,17 @@ impl Home {
             s.runs.len() < MAX_RUNS && !s.runs.contains_key(&id),
             "farm saturated"
         );
-        let ready = s.peers.len() + 1;
-        let first = scheduler
-            .pull(LOCAL, ready, self.now())
-            .context("empty run")?;
+        let now = self.now();
+        // A shared run starts on home, which also renders every calibration
+        // reference. A remote-first run leaves its unit for a worker's offer.
+        let (first, remote_until) = if spec.placement == Placement::Remote {
+            let wait = Duration::from_millis(crate::transfer::staging_ms(manifest.len).into());
+            (None, Some(now + wait))
+        } else {
+            let ready = s.peers.len() + 1;
+            let first = scheduler.pull(LOCAL, ready, now).context("empty run")?;
+            (Some(first), None)
+        };
         s.runs.insert(
             id,
             Run {
@@ -769,8 +792,10 @@ impl Home {
                 probes: Default::default(),
                 mixed: None,
                 trace: Default::default(),
-                started: self.now(),
+                started: now,
                 local_frame: None,
+                remote_until,
+                remote: None,
             },
         );
         s.order.push_back(id);
@@ -779,9 +804,27 @@ impl Home {
         Ok(Some(RunHandle {
             home: self.clone(),
             id,
-            local: queue(first),
+            local: first.map(queue).unwrap_or_default(),
             delivered: 0,
         }))
+    }
+
+    /// Home's reason to render a remote-first unit itself, or None while a
+    /// worker can still take it. Even then, home only gets the unit if no
+    /// worker holds it: the scheduler issues each pending unit once.
+    fn remote_fallback(&self, s: &State, r: &Run, now: Instant) -> Option<&'static str> {
+        if r.scheduler.attempted() {
+            return Some("worker_failed");
+        }
+        if r.remote_until.is_some_and(|until| now >= until) {
+            return Some("remote_timeout");
+        }
+        let candidate = s.peers.iter().any(|(id, p)| {
+            matches!(p.state, "idle" | "warming" | "rendering")
+                && !r.declined.contains(&p.owner.peer)
+                && self.allowed(s, *id, p.owner, r)
+        });
+        (!candidate).then_some("worker_unavailable")
     }
 
     pub(crate) fn disconnect(&self, id: EndpointId, owner: Owner) {
@@ -861,13 +904,17 @@ impl Home {
             let accept = || {
                 let mut s = this.lock();
                 let r = s.runs.get(&run).context("run closed")?;
-                let (device, mixed) = if owner != LOCAL {
+                let (device, mixed, worker) = if owner != LOCAL {
                     let id = EndpointId::from_bytes(&owner.peer)?;
                     ensure!(this.allowed(&s, id, owner, r), "grant closed");
                     let peer = s.peers[&id].cohort;
-                    (peer.device, !this.exact(peer, r.spec.recipe.device))
+                    (
+                        peer.device,
+                        !this.exact(peer, r.spec.recipe.device),
+                        Some(id),
+                    )
                 } else {
-                    (r.spec.recipe.device, false)
+                    (r.spec.recipe.device, false, None)
                 };
                 let r = s.runs.get_mut(&run).context("run closed")?;
                 let now = this.now();
@@ -919,6 +966,15 @@ impl Home {
                         r.local_count += 1;
                     } else {
                         *r.contributors.entry(owner.peer).or_default() += 1;
+                    }
+                    if let Some(worker) = worker
+                        && r.remote_first()
+                    {
+                        r.remote = Some(RemoteReceipt {
+                            device,
+                            worker: worker.to_string(),
+                            exact: !mixed,
+                        });
                     }
                 }
                 this.0.changed.notify_waiters();
@@ -1008,6 +1064,16 @@ impl RunHandle {
     pub fn mixed(&self) -> Option<Device> {
         self.home.lock().runs.get(&self.id).and_then(|r| r.mixed)
     }
+
+    /// The worker that committed a remote-first unit; None for a shared run
+    /// or a unit home rendered.
+    pub fn remote(&self) -> Option<RemoteReceipt> {
+        self.home
+            .lock()
+            .runs
+            .get(&self.id)
+            .and_then(|r| r.remote.clone())
+    }
     pub fn id(&self) -> Id {
         self.id
     }
@@ -1043,13 +1109,19 @@ impl RunHandle {
             let receipt = {
                 let mut s = self.home.lock();
                 let ready = s.peers.len() + 1;
+                let now = self.home.now();
+                let r = s.runs.get(&self.id).context("run closed")?;
+                // None: a worker may still take this remote-first unit.
+                let turn = match r.remote_until {
+                    None => Some(None),
+                    Some(_) => self.home.remote_fallback(&s, r, now).map(Some),
+                };
                 let r = s.runs.get_mut(&self.id).context("run closed")?;
                 ensure!(!r.cancel.is_cancelled(), "cancelled");
                 ensure!(
                     (self.home.0.check)(&r.spec.session, r.generation),
                     "generation closed"
                 );
-                let now = self.home.now();
                 r.scheduler.expire(now);
                 if let Some((n, elapsed_ms)) = r.receipts.pop_front() {
                     Some((r.journal.clone(), r.unit(n), elapsed_ms))
@@ -1061,8 +1133,12 @@ impl RunHandle {
                         bail!("attempt limit exceeded");
                     }
                     if self.local.is_empty()
+                        && let Some(fallback) = turn
                         && let Some(lease) = r.scheduler.pull(LOCAL, ready, now)
                     {
+                        if let Some(reason) = fallback {
+                            r.refusal.get_or_insert_with(|| json!({ "reason": reason }));
+                        }
                         self.local = queue(lease);
                     }
                     if let Some((attempt, unit)) = self.local.pop_front() {
@@ -1138,5 +1214,394 @@ impl Drop for RunHandle {
             self.home.0.changed.notify_waiters();
             drop(r);
         }
+    }
+}
+
+/// Remote-first placement on the deterministic transport boundary: the
+/// broker's own clock, leases and receipts, with no sockets or sleeps.
+#[cfg(all(test, feature = "test-hooks"))]
+mod remote_first {
+    use super::*;
+    use crate::{
+        Product, Recipe,
+        home::testing::{Driver, Participant},
+        iroh::{EndpointAddr, SecretKey, TransportAddr},
+        trust::Role,
+    };
+    use std::{
+        net::{Ipv4Addr, SocketAddr},
+        pin::pin,
+        task::{Context as TaskContext, Poll, Waker},
+    };
+
+    const GENERATION: Id = [7; 16];
+    const CPU: Cohort = Cohort {
+        abi: [4; 32],
+        profile: [5; 32],
+        device: Device::Cpu,
+    };
+
+    fn spec(placement: Placement, frames: Vec<i32>, device: Device) -> RunSpec {
+        RunSpec {
+            calibration: Default::default(),
+            session: "shot".into(),
+            job: None,
+            recipe: Recipe {
+                product: Product::Sequence,
+                device,
+                width: 8,
+                height: 8,
+                percentage: 100,
+                samples: 1,
+            },
+            frames,
+            chunk_size: 1,
+            placement,
+        }
+    }
+
+    fn scene() -> Vec<u8> {
+        [b"BLENDER".as_slice(), &[3; 64]].concat()
+    }
+
+    fn png(tint: u8) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        let mut encoder = ::png::Encoder::new(&mut bytes, 8, 8);
+        encoder.set_color(::png::ColorType::Rgba);
+        encoder.set_depth(::png::BitDepth::Eight);
+        encoder
+            .write_header()
+            .unwrap()
+            .write_image_data(&[tint, 9, 27, 255].repeat(64))
+            .unwrap();
+        bytes
+    }
+
+    struct Rig {
+        driver: Driver,
+        lane: Participant,
+        _root: tempfile::TempDir,
+    }
+
+    fn rig(home: Cohort, worker: Cohort, mixed: bool) -> Rig {
+        let root = tempfile::tempdir().unwrap();
+        let trust = Trust::fixture(&root.path().join("home"), Role::Home, [10; 32]).unwrap();
+        let mut driver = Driver::new(trust, root.path().join("receipts"), home).unwrap();
+        Arc::get_mut(&mut driver.home.0).unwrap().mixed_gpu = mixed;
+        let mut lane = Participant::new(SecretKey::from_bytes(&[101; 32]).public(), worker);
+        let addr = EndpointAddr::from_parts(
+            driver.home.id(),
+            [TransportAddr::Ip(SocketAddr::from((
+                Ipv4Addr::LOCALHOST,
+                4433,
+            )))],
+        );
+        let ticket = driver
+            .home
+            .host(lane.id, GENERATION, addr)
+            .unwrap()
+            .unwrap()
+            .encode();
+        assert!(driver.connect(&mut lane, Some(&ticket)).unwrap());
+        Rig {
+            driver,
+            lane,
+            _root: root,
+        }
+    }
+
+    /// One poll of the local lane: None while it must wait.
+    fn poll(run: &mut RunHandle) -> Option<Event> {
+        let mut next = pin!(run.next());
+        match next
+            .as_mut()
+            .poll(&mut TaskContext::from_waker(Waker::noop()))
+        {
+            Poll::Ready(event) => Some(event.unwrap()),
+            Poll::Pending => None,
+        }
+    }
+
+    fn wait() -> Duration {
+        Duration::from_millis(crate::transfer::staging_ms(scene().len() as u64).into())
+    }
+
+    /// Drive a run whose only unit is already committed to its end.
+    fn delivered(run: &mut RunHandle) -> Unit {
+        let Some(Event::Verified { unit, done: 1, .. }) = poll(run) else {
+            panic!("expected the verified unit");
+        };
+        assert!(matches!(poll(run), Some(Event::Complete)));
+        unit
+    }
+
+    async fn render_home(run: &mut RunHandle) {
+        let Some(Event::Render { attempt, unit }) = poll(run) else {
+            panic!("home should render the unit");
+        };
+        run.rendered(attempt, unit, png(1), 5).await.unwrap();
+        assert_eq!(delivered(run).frame, 42);
+    }
+
+    #[test]
+    fn remote_placement_is_one_sequence_unit() {
+        let rig = rig(CPU, CPU, false);
+        for frames in [vec![1, 2], vec![]] {
+            let spec = spec(Placement::Remote, frames, Device::Cpu);
+            assert!(rig.driver.home.start(spec, GENERATION, scene()).is_err());
+        }
+        let mut tile = spec(Placement::Remote, vec![1], Device::Cpu);
+        tile.recipe.product = Product::Tile;
+        assert!(rig.driver.home.start(tile, GENERATION, scene()).is_err());
+    }
+
+    #[tokio::test]
+    async fn shared_runs_still_start_on_home() {
+        let rig = rig(CPU, CPU, false);
+        let spec = spec(Placement::Shared, vec![42], Device::Cpu);
+        let mut run = rig
+            .driver
+            .home
+            .start(spec, GENERATION, scene())
+            .unwrap()
+            .unwrap();
+        // The unit is already leased to home: a worker's offer has nothing.
+        assert!(rig.driver.offer(rig.lane).unwrap().is_none());
+        render_home(&mut run).await;
+        assert!(run.remote().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_worker_wins_and_home_never_duplicates_it() {
+        let rig = rig(CPU, CPU, false);
+        let spec = spec(Placement::Remote, vec![42], Device::Cpu);
+        let mut run = rig
+            .driver
+            .home
+            .start(spec, GENERATION, scene())
+            .unwrap()
+            .unwrap();
+        assert!(
+            poll(&mut run).is_none(),
+            "home waits for the worker's offer"
+        );
+        let envelope = rig.driver.offer(rig.lane).unwrap().expect("first offer");
+        rig.driver.fetch(&envelope).unwrap();
+        let lease = rig.driver.take(&envelope).unwrap().expect("unit lease");
+        assert_eq!(lease.units.len(), 1);
+        // Past the bounded wait, a live worker lease still owns the unit.
+        let mut waited = Duration::ZERO;
+        while waited <= wait() {
+            rig.driver.advance(Duration::from_secs(10));
+            waited += Duration::from_secs(10);
+            rig.driver.heartbeat(&envelope, lease.attempt).unwrap();
+            assert!(poll(&mut run).is_none(), "home duplicated a leased unit");
+        }
+        rig.driver
+            .deliver(&envelope, lease.attempt, lease.units[0], png(2))
+            .await
+            .unwrap();
+        assert_eq!(delivered(&mut run).frame, 42);
+        assert_eq!(
+            run.remote(),
+            Some(RemoteReceipt {
+                device: Device::Cpu,
+                worker: rig.lane.id.to_string(),
+                exact: true,
+            })
+        );
+        assert!(run.home_only().is_none());
+        assert_eq!(rig.driver.home.lock().runs[&run.id()].local_count, 0);
+    }
+
+    #[tokio::test]
+    async fn home_renders_after_the_bounded_wait() {
+        let rig = rig(CPU, CPU, false);
+        let spec = spec(Placement::Remote, vec![42], Device::Cpu);
+        let mut run = rig
+            .driver
+            .home
+            .start(spec, GENERATION, scene())
+            .unwrap()
+            .unwrap();
+        rig.driver.advance(wait() - Duration::from_secs(1));
+        assert!(poll(&mut run).is_none());
+        rig.driver.advance(Duration::from_secs(1));
+        render_home(&mut run).await;
+        // The worker's late offer finds nothing to render.
+        assert!(rig.driver.offer(rig.lane).unwrap().is_none());
+        assert!(run.remote().is_none());
+        assert_eq!(run.home_only().unwrap()["reason"], "remote_timeout");
+    }
+
+    #[tokio::test]
+    async fn a_yielding_worker_hands_the_unit_straight_home() {
+        let rig = rig(CPU, CPU, false);
+        let spec = spec(Placement::Remote, vec![42], Device::Cpu);
+        let mut run = rig
+            .driver
+            .home
+            .start(spec, GENERATION, scene())
+            .unwrap()
+            .unwrap();
+        let envelope = rig.driver.offer(rig.lane).unwrap().unwrap();
+        rig.driver.fetch(&envelope).unwrap();
+        let lease = rig.driver.take(&envelope).unwrap().unwrap();
+        rig.driver.yield_to_local(&envelope);
+        render_home(&mut run).await;
+        assert!(
+            rig.driver
+                .deliver(&envelope, lease.attempt, lease.units[0], png(2))
+                .await
+                .is_err(),
+            "the yielded attempt cannot commit a second winner"
+        );
+        assert_eq!(run.home_only().unwrap()["reason"], "local_priority");
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_remote_still_fences_both_lanes() {
+        let rig = rig(CPU, CPU, false);
+        // Cancelled while home waits for an offer: nothing renders anywhere.
+        let spec = spec(Placement::Remote, vec![42], Device::Cpu);
+        let mut waiting = rig
+            .driver
+            .home
+            .start(spec.clone(), GENERATION, scene())
+            .unwrap()
+            .unwrap();
+        assert!(poll(&mut waiting).is_none());
+        waiting.cancel();
+        assert!(waiting.next().await.is_err());
+        assert!(rig.driver.offer(rig.lane).unwrap().is_none());
+        drop(waiting);
+        // Cancelled while the worker holds the lease: its result cannot commit, and home
+        // never takes the unit over.
+        let mut leased = rig
+            .driver
+            .home
+            .start(spec, GENERATION, scene())
+            .unwrap()
+            .unwrap();
+        let envelope = rig.driver.offer(rig.lane).unwrap().unwrap();
+        rig.driver.fetch(&envelope).unwrap();
+        let lease = rig.driver.take(&envelope).unwrap().unwrap();
+        leased.cancel();
+        assert!(leased.next().await.is_err());
+        assert!(
+            rig.driver
+                .deliver(&envelope, lease.attempt, lease.units[0], png(2))
+                .await
+                .is_err()
+        );
+        assert!(leased.remote().is_none());
+        let s = rig.driver.home.lock();
+        assert_eq!(s.runs[&leased.id()].local_count, 0);
+        assert_eq!(s.runs[&leased.id()].scheduler.verified(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_lost_worker_hands_the_unit_straight_home() {
+        let rig = rig(CPU, CPU, false);
+        let spec = spec(Placement::Remote, vec![42], Device::Cpu);
+        let mut run = rig
+            .driver
+            .home
+            .start(spec, GENERATION, scene())
+            .unwrap()
+            .unwrap();
+        assert!(poll(&mut run).is_none());
+        rig.driver.disconnect(rig.lane);
+        render_home(&mut run).await;
+        assert_eq!(run.home_only().unwrap()["reason"], "worker_offline");
+    }
+
+    #[tokio::test]
+    async fn an_expired_worker_lease_hands_the_unit_home() {
+        let rig = rig(CPU, CPU, false);
+        let spec = spec(Placement::Remote, vec![42], Device::Cpu);
+        let mut run = rig
+            .driver
+            .home
+            .start(spec, GENERATION, scene())
+            .unwrap()
+            .unwrap();
+        let envelope = rig.driver.offer(rig.lane).unwrap().unwrap();
+        rig.driver.fetch(&envelope).unwrap();
+        let lease = rig.driver.take(&envelope).unwrap().unwrap();
+        rig.driver.advance(crate::leases::LEASE_TTL);
+        render_home(&mut run).await;
+        assert!(
+            rig.driver
+                .deliver(&envelope, lease.attempt, lease.units[0], png(2))
+                .await
+                .is_err()
+        );
+        assert_eq!(run.home_only().unwrap()["reason"], "worker_failed");
+    }
+
+    #[tokio::test]
+    async fn a_mixed_profile_is_admitted_only_by_policy_and_never_calibrated() {
+        let metal = Cohort {
+            device: Device::Metal,
+            ..CPU
+        };
+        let optix = Cohort {
+            device: Device::Optix,
+            profile: [6; 32],
+            ..CPU
+        };
+        // Without the home's mixed policy the profile never becomes a lane.
+        let root = tempfile::tempdir().unwrap();
+        let trust = Trust::fixture(&root.path().join("home"), Role::Home, [10; 32]).unwrap();
+        let mut strict = Driver::new(trust, root.path().join("receipts"), metal).unwrap();
+        let mut lane = Participant::new(SecretKey::from_bytes(&[101; 32]).public(), optix);
+        let addr = EndpointAddr::from_parts(
+            strict.home.id(),
+            [TransportAddr::Ip(SocketAddr::from((
+                Ipv4Addr::LOCALHOST,
+                4433,
+            )))],
+        );
+        let ticket = strict
+            .home
+            .host(lane.id, GENERATION, addr)
+            .unwrap()
+            .unwrap();
+        assert!(!strict.connect(&mut lane, Some(&ticket.encode())).unwrap());
+        let refused = spec(Placement::Remote, vec![42], Device::Metal);
+        assert!(
+            strict
+                .home
+                .start(refused, GENERATION, scene())
+                .unwrap()
+                .is_none()
+        );
+
+        let rig = rig(metal, optix, true);
+        let spec = spec(Placement::Remote, vec![42], Device::Metal);
+        let mut run = rig
+            .driver
+            .home
+            .start(spec, GENERATION, scene())
+            .unwrap()
+            .unwrap();
+        let envelope = rig.driver.offer(rig.lane).unwrap().unwrap();
+        rig.driver.fetch(&envelope).unwrap();
+        // No home reference frame: the lease is the real unit, not a probe.
+        let lease = rig.driver.take(&envelope).unwrap().unwrap();
+        assert_eq!(lease.units[0].ordinal, 0);
+        rig.driver
+            .deliver(&envelope, lease.attempt, lease.units[0], png(2))
+            .await
+            .unwrap();
+        delivered(&mut run);
+        let receipt = run.remote().unwrap();
+        assert_eq!(receipt.device, Device::Optix);
+        assert!(!receipt.exact);
+        assert_eq!(run.mixed(), Some(Device::Optix));
+        let status = rig.driver.home.snapshot();
+        assert_eq!(status["jobs"][0]["placement"], "remote");
+        assert_eq!(status["jobs"][0]["calibration"], serde_json::json!([]));
     }
 }

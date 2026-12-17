@@ -8,7 +8,7 @@ use ba_farm::{
 };
 use ba_protocol::{
     CommandError, ErrorCode,
-    farm::{FarmClient, Outcome, RenderLane, RunSpec},
+    farm::{FarmClient, Outcome, Placement, RemoteReceipt, RenderLane, RunSpec},
     read_frame_with_limit,
     transport::{self, Stream},
     write_frame_with_limit,
@@ -96,6 +96,9 @@ enum Reply {
         done: u32,
     },
     Complete(Option<ba_farm::Device>, Option<serde_json::Value>),
+    /// Replaces `Complete` only for a remote-first run that a worker
+    /// rendered, so an actor that never asks for one never receives it.
+    Remote(RemoteReceipt),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -345,7 +348,12 @@ fn drive(
                 )?;
                 s.write_all(&png)?;
             }
-            Event::Complete => return write(s, &Reply::Complete(run.mixed(), run.home_only())),
+            Event::Complete => {
+                return match run.remote() {
+                    Some(receipt) => write(s, &Reply::Remote(receipt)),
+                    None => write(s, &Reply::Complete(run.mixed(), run.home_only())),
+                };
+            }
         }
     }
 }
@@ -448,6 +456,7 @@ impl FarmClient for Client {
             spec.job = None;
         }
         let total = spec.frames.len() as i32;
+        let remote = spec.placement == Placement::Remote;
         let open = Open::Start {
             actor: Some(actor),
             spec,
@@ -455,7 +464,16 @@ impl FarmClient for Client {
             bytes: scene.len() as u64,
         };
         write(&mut socket, &open).map_err(failed)?;
-        match broker_wait(|| read::<Reply>(&mut socket)).map_err(failed)? {
+        let first = match broker_wait(|| read::<Reply>(&mut socket)) {
+            Ok(reply) => reply,
+            // Nothing was uploaded. A broker that predates remote placement
+            // refuses the unknown field by closing, so render here instead.
+            Err(_) if remote && !jobs::is_cancelled() => {
+                return Ok(Outcome::Local("broker_unavailable"));
+            }
+            Err(error) => return Err(failed(error)),
+        };
+        match first {
             Reply::Upload => (),
             Reply::Local => return Ok(Outcome::Local("no_compatible_worker")),
             Reply::DiskFull {
@@ -532,6 +550,9 @@ impl FarmClient for Client {
                             return Ok(Outcome::HomeOnly(detail));
                         }
                         return Ok(other.map_or(Outcome::Complete, Outcome::Mixed));
+                    }
+                    Reply::Remote(receipt) if remote && delivered == total as u32 => {
+                        return Ok(Outcome::Remote(receipt));
                     }
                     _ => return Err(failed("invalid local receipt")),
                 }

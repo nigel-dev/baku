@@ -55,6 +55,7 @@ fn spec() -> RunSpec {
         },
         frames: (-3..45).step_by(2).collect(),
         chunk_size: 2,
+        placement: Default::default(),
     }
 }
 
@@ -1013,5 +1014,77 @@ async fn runtime_copy_refusal_is_neither_backend_failure_nor_contention() -> Res
     assert_eq!(worker.snapshot()["workers"][0]["reason"], "cache_full");
     assert!(!rig.home.ready(GENERATION, Device::Cpu));
     worker.shutdown().await?;
+    rig.server.shutdown().await
+}
+
+fn still() -> RunSpec {
+    RunSpec {
+        frames: vec![7],
+        chunk_size: 1,
+        placement: ba_protocol::farm::Placement::Remote,
+        ..spec()
+    }
+}
+
+/// Drive a one-unit run to completion; returns how many units home rendered.
+async fn finish_still(run: &mut RunHandle) -> Result<usize> {
+    let mut home = 0;
+    timeout(WAIT, async {
+        let mut verified = 0;
+        loop {
+            match run.next().await? {
+                Event::Render { attempt, unit } => {
+                    home += 1;
+                    run.rendered(attempt, unit, pixels(unit.ordinal), 3).await?;
+                }
+                Event::Verified { unit, done, .. } => {
+                    ensure!(done == 1 && unit.frame == 7, "unexpected receipt");
+                    verified += 1;
+                }
+                Event::Complete => break,
+            }
+        }
+        ensure!(verified == 1, "lost the still");
+        Ok(home)
+    })
+    .await?
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn remote_first_still_renders_on_the_worker_only() -> Result<()> {
+    let rig = Rig::new().await?;
+    let a = rig.pair("a").await?;
+    let mut run = rig.home.start(still(), GENERATION, scene())?.unwrap();
+    assert_eq!(
+        finish_still(&mut run).await?,
+        0,
+        "home duplicated the still"
+    );
+    let receipt = run.remote().context("worker receipt")?;
+    assert_eq!(receipt.worker, a.worker.id().to_string());
+    assert_eq!(receipt.device, Device::Cpu);
+    assert!(receipt.exact);
+    assert!(run.home_only().is_none());
+    drop(run);
+    let job = &rig.home.snapshot()["jobs"][0];
+    assert_eq!(job["placement"], "remote", "{job}");
+    assert_eq!(job["home_frames"], 0, "{job}");
+    assert_eq!(a.lane.calls.load(SeqCst), 1);
+    a.stop().await?;
+    rig.server.shutdown().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn remote_first_still_falls_back_home_after_an_invalid_result() -> Result<()> {
+    let rig = Rig::new().await?;
+    let a = rig.pair("a").await?;
+    a.lane.corrupt.store(true, SeqCst);
+    let mut run = rig.home.start(still(), GENERATION, scene())?.unwrap();
+    assert_eq!(finish_still(&mut run).await?, 1);
+    assert!(run.remote().is_none());
+    assert!(run.home_only().is_some());
+    assert_eq!(a.lane.calls.load(SeqCst), 1);
+    drop(run);
+    a.stop().await?;
     rig.server.shutdown().await
 }

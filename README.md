@@ -103,7 +103,8 @@ unverified backend only as a session preference.
 Worker heartbeats cover slot waits and long frames, not just changes in
 progress. They signal a live connection, not a healthy Blender render.
 A stuck background render can keep its slot until you use `job.cancel`.
-`render.frame` has no runtime limit. `script.run` enforces its own work
+Local `render.frame` has no runtime limit. Opt-in `render.frame --farm remote`
+uses the [farm's per-unit limits](crates/ba-farm/README.md). `script.run` enforces its own work
 budget, excluding GPU admission waits.
 
 Live simulation caches cannot travel with an isolated render. GPU work

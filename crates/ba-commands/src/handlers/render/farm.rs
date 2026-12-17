@@ -1,4 +1,5 @@
-//! Production farm integration of render.sequence and render.contact_sheet (PLAN §§6–8).
+//! Production farm integration of render.sequence and render.contact_sheet (PLAN §§6–8), and
+//! of render.frame's explicit `farm: remote` still.
 //!
 //! The handlers keep planning, frame order, output names, statistics, MP4 encoding and sheet
 //! composition. Only the pixels of individually renderable Cycles frames are distributed, and
@@ -17,10 +18,13 @@ use super::{
 use crate::CommandContext;
 use crate::render_export::fluids::Bundle;
 use crate::render_plan;
-use ba_protocol::farm::{Calibration, Device, Outcome, Product, Recipe, RenderLane, RunSpec, Unit};
+use ba_protocol::farm::{
+    Calibration, Device, Outcome, Placement, Product, Recipe, RemoteReceipt, RenderLane, RunSpec,
+    Unit,
+};
 use ba_protocol::{CommandError, ErrorCode};
 use blender_sys::BlenderEngine;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -664,6 +668,7 @@ impl SequenceFarm {
             recipe: self.recipe,
             frames: lane.frames.clone(),
             chunk_size: chunk_size as u32,
+            placement: Placement::Shared,
         };
         let outcome = render_plan::run(&spec, &self.scene.bytes, &mut lane)?;
         if matches!(outcome, Outcome::Mixed(_)) {
@@ -697,6 +702,7 @@ impl SequenceFarm {
                     self.recipe.device.backend(),other.backend()));
                 self.mixed = true;
             }
+            Outcome::Remote(_) => return Err(unrequested_remote()),
         }
         lane.verify_all()?;
         if jobs::is_cancelled() {
@@ -942,6 +948,7 @@ pub(crate) fn run_sheet(
         recipe,
         frames: frames.to_vec(),
         chunk_size: TILE_CHUNK,
+        placement: Placement::Shared,
     };
     let outcome = render_plan::run(&spec, &scene, &mut lane)?;
     match outcome {
@@ -958,6 +965,7 @@ pub(crate) fn run_sheet(
                 "Unapproved mixed sheet",
             ));
         }
+        Outcome::Remote(_) => return Err(unrequested_remote()),
     }
     lane.verify_all()?;
     if jobs::is_cancelled() {
@@ -991,6 +999,209 @@ pub(crate) fn run_sheet(
         elapsed_ms: lane.elapsed().iter().map(|ms| *ms as f64).collect(),
         rendered_here: lane.rendered_here,
     }))
+}
+
+// --------------------------------------------------------------------------- //
+// render.frame --farm remote
+// --------------------------------------------------------------------------- //
+
+/// A still the farm rendered: the checked unit PNG, who rendered it and how long it took.
+pub(super) struct Still {
+    pub png: Vec<u8>,
+    pub render_ms: f64,
+    /// The worker that rendered it; None when the home lane rendered it after the farm run had
+    /// started (the worker failed, yielded or did not take it in time).
+    pub remote: Option<RemoteReceipt>,
+}
+
+/// The result's `farm` object, and a warning when the worker's profile is not this machine's.
+pub(super) fn still_report(remote: &RemoteReceipt, home: &str) -> (Value, Option<String>) {
+    let profile = if remote.exact { "exact" } else { "mixed" };
+    let report = json!({
+        "requested": "remote", "rendered_on": "worker", "worker": remote.worker,
+        "device": remote.device.backend(), "profile": profile, "pixel_comparison": false,
+    });
+    let warning = (!remote.exact).then(|| {
+        format!(
+            "Rendered remotely on {} with a Cycles profile that differs from this machine's {}: \
+             no pixel comparison was made, so it can differ from a local render.",
+            remote.device.backend(),
+            home
+        )
+    });
+    (report, warning)
+}
+
+#[test]
+fn remote_still_report_names_the_worker_and_warns_only_when_mixed() {
+    let exact = RemoteReceipt {
+        device: Device::Metal,
+        worker: "ab".repeat(32),
+        exact: true,
+    };
+    let (report, warning) = still_report(&exact, "METAL");
+    assert_eq!(report["rendered_on"], "worker");
+    assert_eq!(report["worker"], exact.worker);
+    assert_eq!(report["device"], "METAL");
+    assert_eq!(report["profile"], "exact");
+    assert_eq!(report["pixel_comparison"], false);
+    assert!(warning.is_none());
+    let mixed = RemoteReceipt {
+        device: Device::Optix,
+        exact: false,
+        ..exact
+    };
+    let (report, warning) = still_report(&mixed, "METAL");
+    assert_eq!(report["profile"], "mixed");
+    let warning = warning.unwrap();
+    assert!(
+        warning.contains("OPTIX") && warning.contains("METAL"),
+        "{warning}"
+    );
+    assert!(warning.contains("no pixel comparison"), "{warning}");
+}
+
+/// Offer one standard scene still to a paired worker first ([`Placement::Remote`]).
+///
+/// `None` means nothing was dispatched and the ordinary local path renders the still; the
+/// report says why. The caller has already refused per-call overrides, preview presets and
+/// output formats other than PNG, so the sealed scene is the scene as it is.
+///
+/// Calibration: a shared run measures a new profile against the home's own first frame, which
+/// a remote-first still never renders. Asking for `remote` accepts, for this one still, any
+/// worker the home's existing trust, ABI and mixed-profile policy admits, without a pixel
+/// comparison; a mixed profile is reported and warned about. Sequences are unchanged.
+pub(super) fn run_still(
+    ctx: &CommandContext<'_>,
+    frame: i32,
+    [width, height, percentage]: [i32; 3],
+    samples: i32,
+    report: &mut Report,
+) -> Result<Option<Still>, CommandError> {
+    let session = ctx.state.session_id.clone();
+    if !ctx.config.farm {
+        report.local(
+            "farm_disabled",
+            "Rendered locally: the farm is off in this session (config farm). \
+             `ba status` shows the farm's workers."
+                .into(),
+        );
+        return Ok(None);
+    }
+    if !report.ready(&session) {
+        return Ok(None);
+    }
+    let eng = ctx.engine;
+    let recipe = (|| {
+        if rna_str(eng, "scene.render.engine").as_deref() != Some("CYCLES") {
+            return Err("not_cycles");
+        }
+        if let Some(reason) = unsupported_scene(eng) {
+            return Err(reason);
+        }
+        sequence_png(
+            rna_str(eng, "scene.render.image_settings.color_depth").as_deref(),
+            rna_str(eng, "scene.render.image_settings.color_mode").as_deref(),
+        )?;
+        let device = effective_device(eng).ok_or("unknown_device")?;
+        let samples = if samples != 0 {
+            samples
+        } else {
+            rna_i32(eng, "scene.cycles.samples").unwrap_or(0)
+        };
+        render_plan::recipe(
+            Product::Sequence,
+            device,
+            width,
+            height,
+            percentage,
+            samples,
+        )
+        .ok_or("settings")
+    })();
+    let recipe = match recipe {
+        Ok(recipe) => recipe,
+        Err(reason) => {
+            stay_local(&session, reason, report);
+            return Ok(None);
+        }
+    };
+    if crate::render_flush::prepare(eng).is_err() {
+        stay_local(&session, "edit_buffers", report);
+        return Ok(None);
+    }
+    report
+        .warnings
+        .extend(crate::render_export::metal_texture_warnings());
+    let scene = match seal(eng, &ctx.state.scratch_dir) {
+        Ok(bytes) => bytes,
+        Err(reason) => {
+            render_plan::local_only(&session, reason);
+            report.local(reason, render_plan::export_warning(reason));
+            return Ok(None);
+        }
+    };
+    let stage = TempDir(unique_path(&ctx.state.scratch_dir, "ba-farm-still"));
+    let mut lane = FarmLane::new(eng, recipe, vec![frame], stage.path().to_path_buf())?;
+    let spec = RunSpec {
+        calibration: Calibration::Default,
+        session: session.clone(),
+        job: jobs::current_job_id(),
+        recipe,
+        frames: vec![frame],
+        chunk_size: 1,
+        placement: Placement::Remote,
+    };
+    let remote = match render_plan::run(&spec, &scene, &mut lane)? {
+        Outcome::Local(reason) => {
+            render_plan::local_only(&session, reason);
+            report.local(reason, render_plan::local_warning(reason));
+            return Ok(None);
+        }
+        Outcome::Remote(receipt) => Some(receipt),
+        // Home rendered the one unit inside the farm run: never render it again.
+        Outcome::HomeOnly(detail) => {
+            report.home_only(detail);
+            None
+        }
+        Outcome::Complete | Outcome::Mixed(_) => {
+            return Err(CommandError::new(
+                ErrorCode::InternalError,
+                "The farm finished a remote still without saying who rendered it",
+            )
+            .with_hint("This is a farm protocol mismatch; update ba on both machines."));
+        }
+    };
+    lane.verify_all()?;
+    if jobs::is_cancelled() {
+        return Err(cancelled_render());
+    }
+    Ok(Some(Still {
+        png: lane.read(0)?,
+        render_ms: lane.elapsed()[0] as f64,
+        remote,
+    }))
+}
+
+/// A `farm: remote` still that differs from the saved scene renders locally. The broker hears
+/// the reason only in a session whose farm is on.
+pub(super) fn still_stays_local(
+    ctx: &CommandContext<'_>,
+    reason: &'static str,
+    report: &mut Report,
+) {
+    if ctx.config.farm {
+        render_plan::local_only(&ctx.state.session_id, reason);
+    }
+    report.local(reason, render_plan::skip_warning(reason));
+}
+
+fn unrequested_remote() -> CommandError {
+    CommandError::new(
+        ErrorCode::InternalError,
+        "The farm placed a shared run as a remote still",
+    )
+    .with_hint("This is a farm protocol mismatch; update ba on both machines.")
 }
 
 // --------------------------------------------------------------------------- //
@@ -1081,4 +1292,230 @@ fn farm_plan_names_oversized_texture_before_worker_dispatch() {
             prepare_sequence(ctx, &[1, 2], [256, 256, 100], Some(1), None, &mut report).unwrap();
         assert!(report.warnings.iter().any(|warning|warning.contains("Earth (24000x2) exceeds Metal 16384 px texture limit; resize to <=16384 px for Mac GPU workers")), "{:?}",report.warnings);
     });
+}
+
+/// What the scripted broker does with a remote still.
+#[cfg(test)]
+#[derive(Clone, Copy)]
+enum Script {
+    /// A worker on this backend rendered it and the broker verified it.
+    Worker(Device, bool),
+    /// No lease was issued: the ordinary local path must render it.
+    Declined,
+    /// The farm ran the still, but the home lane rendered it after the worker could not.
+    Home,
+    /// The job was cancelled while the broker waited for the worker.
+    Cancelled,
+}
+
+/// The remote-still contract against the real handler, the real sealed export and real
+/// Blender, with only the broker scripted. Returns the result, how often the broker ran and
+/// the first published pixel.
+#[cfg(test)]
+fn remote_still(
+    script: Script,
+    params: Value,
+) -> (Result<Value, CommandError>, usize, Option<[u8; 4]>) {
+    use std::{cell::Cell, rc::Rc};
+    struct Broker(Script, Rc<Cell<usize>>);
+    impl ba_protocol::farm::FarmClient for Broker {
+        fn available(&self, _: &str) -> bool {
+            true
+        }
+        fn local_only(&self, _: &str, _: &'static str) {}
+        fn run(
+            &self,
+            spec: &RunSpec,
+            scene: &[u8],
+            lane: &mut dyn RenderLane,
+        ) -> Result<Outcome, CommandError> {
+            self.1.set(self.1.get() + 1);
+            assert_eq!(spec.placement, Placement::Remote);
+            assert_eq!(spec.recipe.product, Product::Sequence);
+            assert_eq!(spec.frames, [3]);
+            assert!(scene.starts_with(b"BLENDER"));
+            let unit = Unit {
+                ordinal: 0,
+                frame: 3,
+                recipe_index: 0,
+            };
+            let (device, exact) = match self.0 {
+                Script::Declined => return Ok(Outcome::Local("worker_unavailable")),
+                Script::Cancelled => {
+                    return Err(CommandError::new(
+                        ErrorCode::JobCancelled,
+                        "Render cancelled",
+                    ));
+                }
+                Script::Home => {
+                    let png = lane.render(unit)?;
+                    lane.verified(unit, &png, 4)?;
+                    return Ok(Outcome::HomeOnly(json!({"reason": "remote_timeout"})));
+                }
+                Script::Worker(device, exact) => (device, exact),
+            };
+            let [w, h] = spec.recipe.dimensions().unwrap();
+            let pixels = [200, 40, 10, 255].repeat((w * h) as usize);
+            let png =
+                ba_imaging::encode_png_rgba8(w, h, &pixels, ba_imaging::PngChannels::Rgba).unwrap();
+            lane.verified(unit, &png, 9)?;
+            Ok(Outcome::Remote(RemoteReceipt {
+                device,
+                worker: "cd".repeat(32),
+                exact,
+            }))
+        }
+    }
+    blender_sys::shared_engine(move |engine| {
+        engine.file_reset(64, 64, 1, 24).unwrap();
+        engine.rna_set_str("scene.render.engine", "CYCLES").unwrap();
+        engine.rna_set_str("scene.cycles.device", "CPU").unwrap();
+        engine
+            .rna_set_str("scene.render.image_settings.file_format", "PNG")
+            .unwrap();
+        engine
+            .rna_set_str("scene.render.image_settings.color_depth", "8")
+            .unwrap();
+        {
+            use crate::handlers::asset::{
+                Handles,
+                rna::{Arg, R},
+            };
+            let _scope = Handles::acquire().unwrap();
+            let main = R::data().unwrap();
+            let name = Arg::Str("Shot");
+            let data = main.ptr("cameras").unwrap().make("new", &[name]).unwrap();
+            let camera = main
+                .ptr("objects")
+                .unwrap()
+                .make("new", &[name, Arg::Ptr(data)])
+                .unwrap();
+            R::context()
+                .and_then(|c| c.ptr("scene")?.ptr("collection")?.ptr("objects"))
+                .unwrap()
+                .exec("link", &[Arg::Ptr(camera)])
+                .unwrap();
+        }
+        super::set_camera_pointer(engine, "scene.camera", Some("Shot")).unwrap();
+        let calls = Rc::new(Cell::new(0));
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = crate::SessionState::new("farm-still");
+        let mut config = ba_protocol::BaConfig {
+            farm: true,
+            ..Default::default()
+        };
+        let registry = ba_spec::SpecRegistry::load_all();
+        let mut ctx = CommandContext {
+            engine,
+            state: &mut state,
+            config: &mut config,
+            registry: &registry,
+            registered_commands: &[],
+        };
+        let mut params = params;
+        let path = dir.path().join("still.png");
+        params["path"] = json!(path);
+        render_plan::install(Some(Box::new(Broker(script, calls.clone()))));
+        let result = super::handle_frame(&mut ctx, &params);
+        render_plan::install(None);
+        engine.file_reset(256, 256, 1, 24).unwrap();
+        let pixel = result.as_ref().ok().map(|result| {
+            let written = std::fs::read(&path).unwrap();
+            let (w, h, pixels) = ba_imaging::decode_rgba8(&written).unwrap();
+            assert_eq!([w, h], [result["width"].as_u64().unwrap() as u32; 2]);
+            pixels[..4].try_into().unwrap()
+        });
+        if result.is_err() {
+            assert!(!path.exists(), "a failed farm still published an image");
+        }
+        (result, calls.get(), pixel)
+    })
+}
+
+#[cfg(test)]
+fn still_params(extra: Value) -> Value {
+    let mut params = json!({"farm": "remote", "frame": 3, "width": 32, "height": 32,
+                            "samples": 1, "attach": "none"});
+    params
+        .as_object_mut()
+        .unwrap()
+        .extend(extra.as_object().unwrap().clone());
+    params
+}
+
+#[test]
+fn a_remote_still_reports_the_backend_the_worker_used() {
+    let (result, calls, pixel) = remote_still(
+        Script::Worker(Device::Optix, false),
+        still_params(json!({"width": 48, "height": 48, "samples": 2})),
+    );
+    let result = result.unwrap();
+    assert_eq!(calls, 1);
+    // The worker's OptiX, never this machine's backend or the sequence-only MIXED.
+    assert_eq!(result["device"], "OPTIX", "{result}");
+    assert!(!result.to_string().contains("MIXED"), "{result}");
+    assert_eq!(result["farm"]["rendered_on"], "worker");
+    assert_eq!(result["farm"]["device"], "OPTIX");
+    assert_eq!(result["farm"]["worker"], "cd".repeat(32));
+    assert_eq!(result["farm"]["profile"], "mixed");
+    assert_eq!(result["first_render_in_session"], false);
+    assert_eq!(result["render_ms"], 9.0);
+    assert!(result.get("farm_ineligibility").is_none());
+    let warning = result["warnings"][0].as_str().unwrap();
+    assert!(warning.contains("OPTIX") && warning.contains("no pixel comparison"));
+    // The worker's flat colour, not a local render, re-encoded as the scene's colour mode.
+    assert_eq!(pixel.unwrap()[..3], [200, 40, 10]);
+
+    // The same backend and certified profile: no mixed-profile warning.
+    let (result, _, _) = remote_still(Script::Worker(Device::Cpu, true), still_params(json!({})));
+    let result = result.unwrap();
+    assert_eq!(result["device"], "CPU");
+    assert_eq!(result["farm"]["profile"], "exact");
+    assert_eq!(result["warnings"], json!([]));
+}
+
+#[test]
+fn a_still_home_rendered_inside_the_farm_run_reports_this_machine() {
+    let (result, calls, _) = remote_still(Script::Home, still_params(json!({})));
+    let result = result.unwrap();
+    assert_eq!(calls, 1);
+    assert_eq!(result["device"], "CPU", "{result}");
+    assert_eq!(result["farm"]["rendered_on"], "home");
+    assert_eq!(result["farm"]["device"], "CPU");
+    assert_eq!(result["farm"]["dispatched"], true);
+    assert!(result["farm"].get("worker").is_none());
+    assert_eq!(result["farm_ineligibility"]["reason"], "remote_timeout");
+    assert!(!result.to_string().contains("MIXED"), "{result}");
+}
+
+#[test]
+fn a_cancelled_remote_still_publishes_nothing_and_never_renders_locally() {
+    let (result, calls, _) = remote_still(Script::Cancelled, still_params(json!({})));
+    assert_eq!(calls, 1);
+    assert_eq!(result.unwrap_err().code, ErrorCode::JobCancelled);
+}
+
+#[test]
+fn a_declined_or_overridden_remote_still_renders_locally() {
+    let (result, calls, _) = remote_still(Script::Declined, still_params(json!({})));
+    let result = result.unwrap();
+    assert_eq!(calls, 1);
+    assert_eq!(result["farm"]["rendered_on"], "home");
+    assert_eq!(result["farm"]["dispatched"], false);
+    assert_eq!(result["farm_ineligibility"]["reason"], "worker_unavailable");
+    assert_eq!(result["device"], "CPU");
+    // A per-call override never seals or dispatches the scene.
+    let worker = Script::Worker(Device::Optix, false);
+    let (result, calls, _) = remote_still(worker, still_params(json!({"film_transparent": true})));
+    let result = result.unwrap();
+    assert_eq!(calls, 0);
+    assert_eq!(result["farm_ineligibility"]["reason"], "overrides");
+    assert_eq!(result["farm"]["rendered_on"], "home");
+    // Without farm remote, the farm is never consulted.
+    let mut params = still_params(json!({}));
+    params.as_object_mut().unwrap().remove("farm");
+    let (result, calls, _) = remote_still(worker, params);
+    let result = result.unwrap();
+    assert_eq!(calls, 0);
+    assert!(result.get("farm").is_none() && result.get("farm_ineligibility").is_none());
 }

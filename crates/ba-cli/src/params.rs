@@ -1151,6 +1151,20 @@ mod tests {
     }
 
     #[test]
+    fn render_frame_farm_is_an_opt_in_placement() {
+        let spec = ba_spec::SpecRegistry::find_command("render.frame").unwrap();
+        for mode in ["local", "remote"] {
+            let p = coerce_params(&spec, &tokens(&["--farm", mode])).unwrap();
+            assert_eq!(p["farm"], mode);
+        }
+        assert!(coerce_params(&spec, &tokens(&["--farm", "split"])).is_err());
+        assert!(
+            coerce_params(&spec, &tokens(&["--frame", "1"])).unwrap()["farm"].is_null(),
+            "local stays the default without a value on the wire"
+        );
+    }
+
+    #[test]
     fn a_hyphenated_flag_names_its_snake_case_parameter() {
         let spec = ba_spec::SpecRegistry::find_command("script.run").unwrap();
         let err = coerce_params(&spec, &tokens(&["--max-heap-mb", "64"])).unwrap_err();

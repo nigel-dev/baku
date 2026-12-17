@@ -289,7 +289,9 @@ impl Home {
                 + 3.0 * rtt.unwrap_or_default().as_secs_f64();
             let local = (r.scheduler.pending() + r.scheduler.in_flight()) as f64
                 * r.scheduler.frame_seconds(Some(Owner::HOME));
-            if first > local {
+            // A remote-first unit was explicitly requested on a worker; its
+            // bounded wait, not this estimate, decides when home takes it.
+            if !r.remote_first() && first > local {
                 let run = s.runs.get_mut(&id).expect("active run");
                 run.refusal.get_or_insert_with(|| serde_json::json!({
                     "reason":"transfer_slower_than_local", "worker":peer.to_string(),
@@ -297,8 +299,12 @@ impl Home {
                 }));
                 continue;
             }
+            // Calibration compares a worker's first unit with home's. A
+            // remote-first run has no home reference: the caller accepted any
+            // profile the home's own compatibility policy admits, unmeasured.
             let offer = Offer {
-                calibrate: !self.exact(cohort, r.spec.recipe.device)
+                calibrate: !r.remote_first()
+                    && !self.exact(cohort, r.spec.recipe.device)
                     && r.spec.calibration != ba_protocol::farm::Calibration::Off,
                 source: r.bundle.digest,
                 relay: r.relay.clone(),

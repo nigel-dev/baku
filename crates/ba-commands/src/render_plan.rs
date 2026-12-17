@@ -125,10 +125,22 @@ pub fn skip_warning(reason: &str) -> String {
         "cameras" => {
             "a per-camera sheet stays local, because each cell renders through its own camera"
         }
+        "overrides" => {
+            "a still with per-call overrides (engine, camera, view, film_transparent, bloom, \
+             device or simplify_subdiv) stays local; set them on the scene to render remotely"
+        }
+        "auto_camera" => {
+            "the scene has no active camera, so the still stays local; set scene.camera to \
+             render remotely"
+        }
+        "edit_buffers" => {
+            "an object is in a mode whose unsaved buffers cannot be sealed; switch to Object \
+             mode to render remotely"
+        }
         "not_cycles" => {
             "only Cycles renders are distributed; render with engine CYCLES for the farm"
         }
-        "png_settings" => "farm sequences require 8-bit RGB or RGBA PNG output",
+        "png_settings" => "farm sequences and stills require 8-bit RGB or RGBA PNG output",
         "multiview" => "multiview renders stay local; render one view at a time",
         "border" => "a render border stays local; disable the border to distribute the frames",
         "single_frame" => "a one-frame sequence is one unit, so it renders here",
