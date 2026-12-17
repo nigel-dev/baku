@@ -44,6 +44,26 @@ checked rejection of a changed recipe. Seven Windows sandbox tests
 passed, including child exit with an open descendant pipe and refusal
 of a frame still open for writing.
 
+## Single-frame dispatch (fork)
+
+The same machines and scene rendered frame 73 at 1280 x 720 on `976996a5`
+with `render.frame --farm remote`, then without the flag on Metal. Both
+remote jobs reported one verified OptiX frame, zero home frames and no
+calibration. The local renders below were separate validation calls, not
+part of the farm job. Times are `elapsed_ms` converted to seconds.
+
+| Samples | Remote OptiX | Local Metal | Mean absolute difference (8-bit) |
+|---:|---:|---:|---:|
+| 32 | 22.43 s | 7.29 s | 0.623 |
+| 128 | 20.77 s | 22.73 s | 0.542 |
+
+The 32-sample remote result also differed from the original OptiX sequence
+frame by 0.0021 on average. Compare decoded pixels, not file hashes: the
+still writer re-encodes the verified PNG. Each still starts a separate
+offer, so startup and transfer can outweigh faster GPU work on short jobs.
+Revoking the isolated grant during staging handed the frame back to Metal;
+cancelling during staging published no image.
+
 ## Prior upstream validation
 
 Linux OptiX and Apple Metal contributed **verified frames concurrently**
