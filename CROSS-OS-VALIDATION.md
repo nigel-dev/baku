@@ -1,5 +1,51 @@
 # Cross-OS render validation
 
+## Windows retained GPU worker (fork)
+
+On 17 December 2026, an M4 Max home (Metal) and Windows 11 RTX 4090
+worker (OptiX, driver 610.88, noninteractive session) rendered two
+16-frame passes from revision `c9325ae6`. Both used the v0.7.4 native
+Blender runtime. The Windows executables were cross-built for
+`x86_64-pc-windows-gnu`; the home and worker used separate test installs
+and fresh pairing, with default cross-device calibration. These are
+measurements of a particular 3,035-object animation, not a GPU benchmark.
+
+```sh
+ba --session dolly render.sequence --device GPU --out_dir /absolute/new-directory \
+  --frame_start 70 --frame_end 85 --width 1280 --height 720 --samples 32 \
+  --chunk_size 2 --farm-calibration default --strict_warnings true
+```
+
+| Run | Metal frames | OptiX frames | Mean OptiX unit | Wall time |
+|---|---:|---:|---:|---:|
+| Previous v0.7.4 run | 10 | 6 | 11.00 s | 94.14 s |
+| Retained, first run | 7 | 9 | 3.76 s | 98.52 s |
+| Retained, repeat | 6 | 10 | 3.78 s | 77.31 s |
+
+All three runs verified 16 receipts with zero retries. Unit time is
+the broker's `elapsed_ms` for accepted frames, excluding the extra
+calibration frame. With retention, calibration pays the Windows cold
+start for an offer. The repeat is a new offer, not cross-run process
+reuse. Home timing varied, and wall time includes setup and delivery.
+No fixed speedup for the entire animation follows from these results.
+
+To check reuse on the Windows machine itself, run the following in a
+noninteractive session with the matching runtime installed:
+
+```powershell
+$env:BAKU_GPU = '1'
+$env:BAKU_FARM_DEVICE = 'OPTIX'
+cargo test --locked -p ba-daemon --test farm_child windows_retained_gpu_sequence -- --ignored --nocapture
+```
+
+The native test on `c2e663db` exercised one AppContainer across four
+units, compared the repeated frame with a fresh child's pixels and
+checked rejection of a changed recipe. Seven Windows sandbox tests
+passed, including child exit with an open descendant pipe and refusal
+of a frame still open for writing.
+
+## Prior upstream validation
+
 Linux OptiX and Apple Metal contributed **verified frames concurrently**
 on 14 December 2026 (CET). Four `ba render.sequence` calls across two
 test pairs published **144 PNGs**. Each file's SHA-256 was checked
