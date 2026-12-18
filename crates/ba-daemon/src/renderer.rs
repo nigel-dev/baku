@@ -612,6 +612,7 @@ impl Replica {
                     .map(|(before, after)| before.saturating_sub(after));
                 gpu::note_release(freed, ms, missing);
                 self.render_data = None;
+                self.disarm_still();
                 crate::actor::log(&format!(
                     "released GPU render data: a render elsewhere waits for {missing} MiB of VRAM; freed {} MiB in {ms:.0} ms (the next render here rebuilds it)",
                     freed.map_or_else(|| "unmeasured".to_string(), |mib| mib.to_string()),
@@ -659,6 +660,7 @@ impl Replica {
                     None => Ok(Message::Done(value, status)),
                     Some(message) => {
                         self.revision = None;
+                        self.disarm_still();
                         Err(CommandError::new(ErrorCode::BlenderError, message)
                             .with_hint(
                                 "Port custom Freestyle style modules to Psychoscript (JavaScript) using `import { Operators, ... } from \"freestyle\"`, or switch Freestyle control mode to EDITOR.",
@@ -667,7 +669,12 @@ impl Replica {
                     }
                 }
             }
-            other => other,
+            other => {
+                if !matches!(other, Ok(Message::Done(..))) {
+                    self.disarm_still();
+                }
+                other
+            }
         }
     }
 
@@ -678,6 +685,19 @@ impl Replica {
         {
             crate::farm::install(&ba_protocol::platform::runtime_dir(), session);
         }
+        // Taking the exact-copy cache leaves it disabled: every early return and error below
+        // (a bake, a refused base, a failed load) clears it.
+        #[cfg(feature = "farm")]
+        let mut still = std::mem::take(
+            self.state
+                .still_seal
+                .get_mut()
+                .unwrap_or_else(|e| e.into_inner()),
+        );
+        #[cfg(feature = "farm")]
+        let prior = self.revision;
+        #[cfg(feature = "farm")]
+        let same_scratch = self.state.scratch_dir == task.scratch;
         self.state.scratch_dir = task.scratch;
         let dir = self.state.scratch_dir.clone();
         let (rev, changes) = match task.scene {
@@ -719,6 +739,26 @@ impl Replica {
             self.set_device(&task.config.cycles_device)?;
         }
         self.config = task.config;
+        // Arm only for a frame, after the checked exact load or applied patch, before dispatch.
+        // The cached copy survives only an applied empty patch from the same prior revision.
+        #[cfg(feature = "farm")]
+        {
+            still.arm_task(&ba_commands::render_export::Arming {
+                frame: matches!(task.op, Operation::Frame),
+                trusted: self.state.freestyle_scripts_trusted,
+                config: &self.config,
+                scratch: &self.state.scratch_dir,
+                same_scratch,
+                prior,
+                revision: rev,
+                changes,
+            });
+            *self
+                .state
+                .still_seal
+                .get_mut()
+                .unwrap_or_else(|e| e.into_inner()) = still;
+        }
         let cmd = match task.op {
             Operation::Preview => None,
             Operation::Frame => Some("render.frame"),
@@ -774,6 +814,7 @@ impl Replica {
             // A handler failed to put back a render override. The pixels
             // already produced cannot be retried; fence the next revision.
             self.revision = None;
+            self.disarm_still();
             crate::actor::log("render settings changed during rendering; requiring a fresh base");
         }
         match result {
@@ -783,9 +824,20 @@ impl Replica {
             }
             Err(e) => {
                 self.revision = None;
+                self.disarm_still();
                 Err(e)
             }
         }
+    }
+
+    /// Clear the renderer-armed exact-copy cache (failure, guard mismatch, nonframe, pressure).
+    fn disarm_still(&mut self) {
+        #[cfg(feature = "farm")]
+        self.state
+            .still_seal
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .disarm();
     }
 }
 

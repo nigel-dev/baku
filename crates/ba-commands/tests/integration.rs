@@ -491,6 +491,9 @@ mod step1_script_files_digest;
 #[cfg(feature = "script")]
 #[path = "step1_session_file.rs"]
 mod step1_session_file;
+#[cfg(all(feature = "script", feature = "farm"))]
+#[path = "still_seal.rs"]
+mod still_seal;
 #[cfg(feature = "script")]
 #[path = "text_references.rs"]
 mod text_references;

@@ -80,6 +80,10 @@ pub struct SessionState {
     pub file_run: Option<u64>,
     /// Optional bound project directory for verified Baku extensions (from BAKU_EXTENSIONS_PROJECT).
     pub extensions_project: Option<PathBuf>,
+    /// The renderer-armed exact-copy cache for farm stills; disabled until a GPU renderer's
+    /// render_lane arms it (crate::render_export::seal_still).
+    #[cfg(feature = "farm")]
+    pub still_seal: crate::render_export::StillCache,
 }
 
 /// This process's own dir for `session_id` in `scratch`: `<scratch>/<session>-<pid>`. It holds
@@ -141,6 +145,8 @@ impl SessionState {
             files: Default::default(),
             file_run: None,
             extensions_project: None,
+            #[cfg(feature = "farm")]
+            still_seal: Default::default(),
         }
     }
 

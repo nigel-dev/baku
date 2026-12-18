@@ -209,6 +209,150 @@ pub fn seal(engine: &BlenderEngine, scratch: &Path) -> Result<memmap2::Mmap, &'s
     exact(engine, scratch, &[])
 }
 
+/// Expire on access. Don't let an idle renderer pin a multi-GiB staging file.
+const STILL_SEAL_TTL: std::time::Duration = std::time::Duration::from_secs(600);
+const MAX_CACHED_SEAL: usize = 512 << 20;
+
+/// What the renderer process proved about the scene it just loaded or patched, before it ran a
+/// frame command: only an equal permit may reuse a cached exact copy.
+#[derive(Debug, PartialEq, Eq, Clone)]
+pub struct Permit {
+    revision: u64,
+    config: String,
+    scratch: PathBuf,
+}
+
+impl Permit {
+    /// None when the config cannot be keyed.
+    pub fn new(revision: u64, config: &ba_protocol::BaConfig, scratch: &Path) -> Option<Self> {
+        Some(Self {
+            revision,
+            config: serde_json::to_string(config).ok()?,
+            scratch: scratch.to_path_buf(),
+        })
+    }
+}
+
+struct Cached {
+    permit: Permit,
+    fingerprint: Fingerprint,
+    scene: std::sync::Arc<memmap2::Mmap>,
+    taken: std::time::Instant,
+}
+
+/// The single, bounded exact-copy cache of a GPU renderer process. Disabled by default (the
+/// author and every CPU session): only the renderer's `render_lane` arms it, after a checked
+/// exact load or an applied patch and before it dispatches a frame command. No pixels.
+#[derive(Default)]
+pub struct StillSeal {
+    permit: Option<Permit>,
+    cached: Option<Cached>,
+}
+
+impl StillSeal {
+    /// Drop the permit and the cached copy.
+    pub fn disarm(&mut self) {
+        *self = Self::default();
+    }
+
+    /// The renderer's whole arming decision for one task, run after the checked exact load or
+    /// applied patch and before dispatch. `scene` describes how the scene reached `revision`:
+    /// the revision held before this task (`prior`), the patch's change count (None for an exact
+    /// load) and whether the scratch is the one the cache was taken in. Anything that is not a
+    /// GPU frame with untrusted scripts leaves the cache disabled. Returns whether it armed.
+    pub fn arm_task(&mut self, task: &Arming<'_>) -> bool {
+        let ok =
+            task.frame && !task.trusted && !task.config.cycles_device.eq_ignore_ascii_case("CPU");
+        let Some(permit) = ok
+            .then(|| Permit::new(task.revision, task.config, task.scratch))
+            .flatten()
+        else {
+            self.disarm();
+            return false;
+        };
+        let unchanged =
+            task.same_scratch && task.changes == Some(0) && task.prior == Some(task.revision);
+        self.arm(permit, unchanged);
+        true
+    }
+
+    /// Arm for the task about to run. `unchanged` is true only when the scene was brought to
+    /// `next.revision` by an applied patch with zero changes from that same prior revision;
+    /// a cached copy survives only then and only for an equal permit.
+    pub fn arm(&mut self, next: Permit, unchanged: bool) {
+        let keep = unchanged && self.cached.as_ref().is_some_and(|c| c.permit == next);
+        if !keep {
+            self.cached = None;
+        }
+        self.permit = Some(next);
+    }
+}
+
+/// What `render_lane` knows when it arms (see [`StillSeal::arm_task`]).
+pub struct Arming<'a> {
+    pub frame: bool,
+    pub trusted: bool,
+    pub config: &'a ba_protocol::BaConfig,
+    pub scratch: &'a Path,
+    pub same_scratch: bool,
+    pub prior: Option<u64>,
+    pub revision: u64,
+    pub changes: Option<usize>,
+}
+
+/// Interior-mutable slot on the session state.
+pub type StillCache = std::sync::Mutex<StillSeal>;
+
+/// [`seal`] for a farm still run inside a renderer process, returning the cached exact copy of
+/// the immutable frame scene when the renderer armed it (see [`StillSeal`]) with a permit
+/// equal to this call's revision-independent state: the same config and scratch, Freestyle
+/// scripts untrusted, no running script, a passing live eligibility walk and the same live
+/// fingerprint (including `RenderState`). Without a permit, or on any other difference, it
+/// takes a fresh exact copy exactly like [`seal`]. Each dispatch still authorizes itself.
+pub fn seal_still(
+    ctx: &crate::CommandContext<'_>,
+) -> Result<std::sync::Arc<memmap2::Mmap>, &'static str> {
+    let lock = || {
+        ctx.state
+            .still_seal
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    };
+    let fresh = || exact(ctx.engine, &ctx.state.scratch_dir, &[]).map(std::sync::Arc::new);
+    let permit = lock().permit.clone();
+    let Some(permit) = permit.filter(|p| {
+        !ctx.state.freestyle_scripts_trusted
+            && !crate::handlers::script::rna_active()
+            && Permit::new(p.revision, ctx.config, &ctx.state.scratch_dir).as_ref() == Some(p)
+    }) else {
+        return fresh();
+    };
+    // Taking the entry out leaves the cache empty on every failure below.
+    let held = lock().cached.take();
+    if let Some(entry) = held
+        && entry.permit == permit
+        && entry.taken.elapsed() < STILL_SEAL_TTL
+    {
+        eligible_rooted(ctx.engine, None, &[])?;
+        if fingerprint(ctx.engine)? == entry.fingerprint {
+            let scene = entry.scene.clone();
+            lock().cached = Some(entry);
+            return Ok(scene);
+        }
+    }
+    let before = fingerprint(ctx.engine)?;
+    let scene = fresh()?;
+    if scene.len() <= MAX_CACHED_SEAL && fingerprint(ctx.engine)? == before {
+        lock().cached = Some(Cached {
+            permit,
+            fingerprint: before,
+            scene: scene.clone(),
+            taken: std::time::Instant::now(),
+        });
+    }
+    Ok(scene)
+}
+
 fn exact(
     engine: &BlenderEngine,
     scratch: &Path,

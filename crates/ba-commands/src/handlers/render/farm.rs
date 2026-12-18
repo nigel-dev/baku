@@ -1133,7 +1133,7 @@ pub(super) fn run_still(
     report
         .warnings
         .extend(crate::render_export::metal_texture_warnings());
-    let scene = match seal(eng, &ctx.state.scratch_dir) {
+    let scene = match crate::render_export::seal_still(ctx) {
         Ok(bytes) => bytes,
         Err(reason) => {
             render_plan::local_only(&session, reason);
