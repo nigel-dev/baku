@@ -592,6 +592,14 @@ impl Home {
             "scene_action",
             "unverified_digest",
             "single_frame",
+            "split_budget",
+            "split_samples",
+            "split_size",
+            "split_unreadable",
+            "compositor",
+            "sequencer",
+            "freestyle",
+            "view_layers",
             "not_cycles",
             "unknown_device",
             "settings",
@@ -676,7 +684,7 @@ impl Home {
                 p.owner == owner
                     && self.matches(p.cohort, run.spec.recipe.device)
                     && (self.exact(p.cohort, run.spec.recipe.device)
-                        || run.spec.recipe.product == crate::Product::Sequence)
+                        || run.spec.recipe.product.portable())
                     && p.conn.open()
             })
             && s.trust.allowed(id, run.generation)
@@ -743,15 +751,22 @@ impl Home {
                     .iter()
                     .all(|frame| frame.unsigned_abs() <= 1_048_574)
                 && (1..=MAX_SCENE).contains(&scene.as_ref().len())
-                && (spec.placement == Placement::Shared
-                    || (spec.frames.len() == 1 && spec.recipe.product == crate::Product::Sequence)),
+                // A sample range is only ever a remote-first still's worker share.
+                && match spec.placement {
+                    Placement::Shared => {
+                        !matches!(spec.recipe.product, crate::Product::Split { .. })
+                    }
+                    Placement::Remote => {
+                        spec.frames.len() == 1 && spec.recipe.product.portable()
+                    }
+                },
             "invalid run"
         );
         if !(self.0.check)(&spec.session, generation)
             || !self.can_offer(
                 generation,
                 spec.recipe.device,
-                spec.recipe.product == crate::Product::Sequence,
+                spec.recipe.product.portable(),
             )
         {
             return Ok(None);
@@ -1740,5 +1755,78 @@ mod remote_first {
         let status = rig.driver.home.snapshot();
         assert_eq!(status["jobs"][0]["placement"], "remote");
         assert_eq!(status["jobs"][0]["calibration"], serde_json::json!([]));
+    }
+
+    /// A split still's worker share: only remote-first, admitted across backends by the mixed
+    /// policy like a sequence frame, and committed only as a carrier of the exact planes.
+    #[tokio::test]
+    async fn a_sample_range_is_a_remote_first_unit_checked_as_its_carrier() {
+        let metal = Cohort {
+            device: Device::Metal,
+            ..CPU
+        };
+        let optix = Cohort {
+            device: Device::Optix,
+            profile: [6; 32],
+            ..CPU
+        };
+        let split = |placement| {
+            let mut spec = spec(placement, vec![42], Device::Metal);
+            spec.recipe.product = Product::Split {
+                offset: 1,
+                total: 3,
+            };
+            spec.recipe.samples = 2;
+            spec
+        };
+        let rig = rig(metal, optix, true);
+        assert!(
+            rig.driver
+                .home
+                .start(split(Placement::Shared), GENERATION, scene())
+                .is_err()
+        );
+        let mut run = rig
+            .driver
+            .home
+            .start(split(Placement::Remote), GENERATION, scene())
+            .unwrap()
+            .unwrap();
+        let envelope = rig.driver.offer(rig.lane).unwrap().unwrap();
+        rig.driver.fetch(&envelope).unwrap();
+        let lease = rig.driver.take(&envelope).unwrap().unwrap();
+        // A picture-sized image is not a carrier: the receipt is refused.
+        assert!(
+            rig.driver
+                .deliver(&envelope, lease.attempt, lease.units[0], png(2))
+                .await
+                .is_err()
+        );
+        let rows = 8 * ba_protocol::farm::SPLIT_PLANES;
+        let mut carrier = Vec::new();
+        let mut encoder = ::png::Encoder::new(&mut carrier, 8, rows);
+        encoder.set_color(::png::ColorType::Rgba);
+        encoder.set_depth(::png::BitDepth::Eight);
+        let pixels: Vec<u8> = (0..8 * rows * 4).map(|i| (i * 7) as u8).collect();
+        let mut writer = encoder.write_header().unwrap();
+        writer.write_image_data(&pixels).unwrap();
+        writer.finish().unwrap();
+        assert!(poll(&mut run).is_none(), "nothing was committed");
+        rig.driver
+            .deliver(&envelope, lease.attempt, lease.units[0], carrier)
+            .await
+            .unwrap();
+        let Some(Event::Verified { png, .. }) = poll(&mut run) else {
+            panic!("expected the verified carrier");
+        };
+        // Canonical re-encoding preserves every carrier byte.
+        let mut reader = ::png::Decoder::new(std::io::Cursor::new(png))
+            .read_info()
+            .unwrap();
+        let mut decoded = vec![0; reader.output_buffer_size().unwrap()];
+        reader.next_frame(&mut decoded).unwrap();
+        assert_eq!(decoded, pixels);
+        assert!(matches!(poll(&mut run), Some(Event::Complete)));
+        assert_eq!(run.remote().unwrap().device, Device::Optix);
     }
 }

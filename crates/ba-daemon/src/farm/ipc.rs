@@ -525,6 +525,9 @@ impl FarmClient for Client {
         });
         let result = (|| {
             broker_wait(|| std::io::copy(&mut &scene[..], &mut socket)).map_err(failed)?;
+            // The broker owns the scene: a worker can stage it while this lane works. Replies
+            // wait in the socket; cancellation still interrupts the local render.
+            lane.started()?;
             let mut delivered = 0;
             loop {
                 if jobs::is_cancelled() {

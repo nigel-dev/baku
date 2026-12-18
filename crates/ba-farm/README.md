@@ -99,11 +99,32 @@ Stills default to local. To offer **one whole frame** to a paired worker:
 ba --session dolly render.frame --farm remote --frame 73 --samples 32 --path /absolute/still.png
 ```
 
+`--farm auto` chooses a placement from this renderer's recent timings for
+the session, scene, camera and local backend. It times the first eligible
+local render, then compares the estimated wall time for each mode, including
+setup and transfer. It stays local unless the predicted gain is at least
+15% and two seconds. A worker failure temporarily biases the next calls
+towards home. History is bounded and does not survive a renderer restart.
+See `farm.placement`, `farm.reason` and `farm.estimate_ms` for the decision;
+`farm.rendered_on` records the outcome after any fallback.
+
 Use the scene's Cycles engine, device and camera, with 8-bit RGB/RGBA PNG
 output, no border and no multiview. Frame, size and sample overrides work.
 Per-call camera, view, engine, explicit GPU/CPU, transparent film, bloom or
 simplification overrides keep the render local. A one-frame `render.sequence`
-still runs locally. This mode does not split a frame between devices.
+still runs locally. `--farm remote` never splits a frame between devices.
+
+`--farm split` renders disjoint Cycles sample ranges concurrently. Home
+takes the first third (rounded down, minimum one); a worker takes the rest.
+Home combines scene-linear passes by actual sample count per pixel, runs
+the scene's denoiser once if enabled, then applies the scene view transform.
+The worker returns a checked lossless carrier, never a native EXR to load.
+`farm.split` gives the half-open ranges and which machine finished them.
+Split requires two or more samples, a single active view layer, no active
+compositor, sequencer strips, Freestyle, preselected sample subset or time
+limit. Its 11 planes must fit the 64 MP transport cap (1080p fits, UHD
+does not). Unsupported splits run locally rather than dropping effects.
+The additional passes cost bandwidth; split is not always the fastest mode.
 
 Home does not render a comparison frame. The usual session grant, ABI and
 profile policy apply; a different profile produces a warning because no

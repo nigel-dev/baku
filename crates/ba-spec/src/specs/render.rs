@@ -378,9 +378,9 @@ pub fn specs() -> Vec<CommandSpec> {
                     "device": device_schema(),
                     "farm": {
                         "type": "string",
-                        "enum": ["local", "remote"],
+                        "enum": ["local", "remote", "split", "auto"],
                         "default": "local",
-                        "description": "remote: offer this still to a paired farm worker first; this machine renders it if no worker takes it in time or the worker fails. Only preset scene Cycles stills of the saved scene with 8-bit RGB/RGBA PNG output and a scene camera; any engine, camera, view, film_transparent, bloom, device or simplify_subdiv override renders locally with farm_ineligibility. width, height, percentage, samples, frame, path, attach and reference work. No shared-frame pixel comparison is made: remote accepts any worker the farm's trust, release and mixed-profile policy admits, and warns when its profile differs. Result farm says who rendered it."
+                        "description": "remote: offer this still to a paired farm worker first; this machine renders it if no worker takes it in time or the worker fails. split: this machine renders floor(samples/3) samples (at least 1) and a worker the rest; device MIXED, else it falls back to this machine. auto: choose local, remote or split from this session's measured timings for the scene, camera and Cycles backend (local and worker render time against pixels x samples, remote setup and transfer); it renders here until a local render was measured, assumes an unmeasured worker is no faster plus ~20 s setup, leaves only when predicted >=15% and >=2 s faster, and backs off after a fallback. History is in memory only, per daemon. Only preset scene Cycles stills of the saved scene with 8-bit RGB/RGBA PNG output and a scene camera; any engine, camera, view, film_transparent, bloom, device or simplify_subdiv override renders locally with farm_ineligibility (auto: farm.reason). width, height, percentage, samples, frame, path, attach and reference work. No shared-frame pixel comparison is made: remote and split accept any worker the farm's trust, release and mixed-profile policy admits, and warn when its profile differs. Result farm says who rendered it and, for auto, why."
                     },
                     "attach": {
                         "type": "string",
@@ -401,7 +401,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 json!({
                     "preset": {"type": "string", "enum": ["scene", "workbench", "wireframe", "eevee_fast", "eevee_full"]},
                     "engine": {"type": "string"},
-                    "device": {"type": "string", "description": "Processor the frame rendered on: CPU, or the Cycles GPU backend (OPTIX, CUDA, HIP, METAL, ONEAPI); GPU for the GPU engines."},
+                    "device": {"type": "string", "description": "Processor the frame rendered on: CPU, or the Cycles GPU backend (OPTIX, CUDA, HIP, METAL, ONEAPI); MIXED for a split still, GPU for the GPU engines."},
                     "samples": {"type": "integer", "description": "Samples rendered with (override, preset's, else the scene's); absent for Workbench in preset scene."},
                     "simplify_subdiv": {"type": ["integer", "null"], "description": "Preview presets: Simplify subdivision level forced for this call; null when the preset turned Simplify off."},
                     "file_format": {"type": "string", "description": "Format written: the file_format param, else the scene's."},
@@ -418,15 +418,29 @@ pub fn specs() -> Vec<CommandSpec> {
                     "reference": reference_result(),
                     "farm": {
                         "type": "object",
-                        "description": "farm remote only: where the still rendered.",
+                        "description": "farm remote, split or auto only: where the still rendered.",
                         "properties": {
-                            "requested": {"type": "string", "enum": ["remote"]},
-                            "rendered_on": {"type": "string", "enum": ["worker", "home"], "description": "worker, or this machine (home)."},
+                            "requested": {"type": "string", "enum": ["remote", "split", "auto"]},
+                            "rendered_on": {"type": "string", "enum": ["worker", "home", "split"], "description": "worker, this machine (home), or both (split)."},
                             "worker": {"type": "string", "description": "The worker's public endpoint id."},
-                            "device": {"type": "string", "description": "Cycles backend that rendered the still."},
+                            "device": {"type": "string", "description": "Cycles backend that rendered the still; MIXED for split."},
+                            "devices": {"type": "object", "description": "split only: home and worker Cycles backends.", "properties": {"home": {"type": "string"}, "worker": {"type": "string"}}, "required": ["home", "worker"], "additionalProperties": false},
+                            "samples": {"type": "object", "description": "split only, when the sample count is known: samples each side rendered.", "properties": {"home": {"type": "integer", "minimum": 1}, "worker": {"type": "integer", "minimum": 1}}, "required": ["home", "worker"], "additionalProperties": false},
                             "profile": {"type": "string", "enum": ["exact", "mixed"], "description": "Whether the worker's certified render profile equals this machine's."},
                             "pixel_comparison": {"type": "boolean", "description": "Always false: no shared frame was compared."},
-                            "dispatched": {"type": "boolean", "description": "Home only: the farm ran the still and home rendered it after the worker could not."}
+                            "split": {"type":"object","description":"Actual [start,end) sample ranges and finishing settings.","properties":{
+                                "total_samples":{"type":"integer"},
+                                "home_samples":{"type":"array","items":{"type":"integer"},"minItems":2,"maxItems":2},
+                                "worker_samples":{"type":"array","items":{"type":"integer"},"minItems":2,"maxItems":2},
+                                "worker_range_rendered_on":{"enum":["worker","home"]},
+                                "combined":{"enum":["scene_linear_sample_weighted"]},
+                                "denoised":{"type":"boolean"},"adaptive":{"type":"boolean"}
+                            },"additionalProperties":false},
+                            "dispatched": {"type": "boolean", "description": "Home only: the farm ran the still and home rendered it after the worker could not."},
+                            "placement": {"type": "string", "enum": ["local", "remote", "split"], "description": "auto only: the placement chosen; rendered_on says where it actually rendered."},
+                            "reason": {"type": "string", "description": "auto only: predicted_faster, predicted_local, cold_local_first, refresh_local, recent_fallback, farm_disabled, farm_unavailable, a scene restriction, or a farm availability reason such as session_not_granted, worker_busy, worker_offline, no_sandbox, stale_broker, broker_offline or broker_unavailable."},
+                            "estimate_ms": {"type": "object", "description": "auto only, when history was consulted: predicted wall ms per placement; split null when samples < 2.", "properties": {"local": {"type": "integer"}, "remote": {"type": "integer"}, "split": {"type": ["integer", "null"]}}, "additionalProperties": false},
+                            "history": {"type": "object", "description": "auto only: measured stills behind the local, worker and split estimates.", "properties": {"local": {"type": "integer"}, "remote": {"type": "integer"}, "split": {"type": "integer"}}, "additionalProperties": false}
                         },
                         "required": ["requested", "rendered_on", "device"],
                         "additionalProperties": false

@@ -50,6 +50,9 @@ use views::{View, ViewCamera};
 mod farm;
 #[cfg(feature = "farm")]
 pub use farm::render_farm_unit;
+// render.frame --farm auto: placement from measured timings.
+#[cfg(feature = "farm")]
+mod placement;
 
 // --------------------------------------------------------------------------- //
 // Constants
@@ -2578,6 +2581,526 @@ fn remote_stills_refuse_per_call_differences_before_export() {
     }
 }
 
+/// render.frame's `farm` placement. Local is the default and reports nothing about the farm.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum FarmMode {
+    Local,
+    Remote,
+    Split,
+    Auto,
+}
+
+impl FarmMode {
+    fn parse(value: Option<&str>) -> Result<Self, CommandError> {
+        Ok(match value.unwrap_or("local") {
+            "local" => Self::Local,
+            "remote" => Self::Remote,
+            "split" => Self::Split,
+            "auto" => Self::Auto,
+            other => {
+                return Err(invalid(
+                    format!("Unknown farm placement '{other}'"),
+                    "Use local (the default), remote, split or auto.",
+                ));
+            }
+        })
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::Remote => "remote",
+            Self::Split => "split",
+            Self::Auto => "auto",
+        }
+    }
+}
+
+#[test]
+fn farm_placements_parse_and_unknown_ones_are_refused() {
+    for mode in [
+        FarmMode::Local,
+        FarmMode::Remote,
+        FarmMode::Split,
+        FarmMode::Auto,
+    ] {
+        assert_eq!(FarmMode::parse(Some(mode.as_str())).unwrap(), mode);
+    }
+    assert_eq!(FarmMode::parse(None).unwrap(), FarmMode::Local);
+    let error = FarmMode::parse(Some("cloud")).unwrap_err();
+    assert!(error.message.contains("cloud"), "{}", error.message);
+}
+
+/// A still `farm: auto` could place, as its timing-history probe, or why auto keeps it local.
+/// Beyond [`remote_still_blocker`] it refuses what the farm would decline after export anyway,
+/// so an auto decision never pays for an export the farm refuses.
+#[cfg(feature = "farm")]
+#[allow(clippy::too_many_arguments)]
+fn still_probe(
+    eng: &BlenderEngine,
+    session: &str,
+    params: &Value,
+    preview: bool,
+    fallback: bool,
+    format: &str,
+    auto_camera: bool,
+    [width, height, percentage]: [i32; 3],
+    samples: i32,
+) -> Result<placement::Probe, &'static str> {
+    if let Some(reason) = remote_still_blocker(params, preview, fallback, format) {
+        return Err(reason);
+    }
+    let camera = rna_str(eng, "scene.camera").filter(|_| !auto_camera);
+    let camera = camera.ok_or("auto_camera")?;
+    if rna_str(eng, "scene.render.engine").as_deref() != Some("CYCLES") {
+        return Err("not_cycles");
+    }
+    if rna_bool(eng, "scene.render.use_multiview") == Some(true) {
+        return Err("multiview");
+    }
+    if rna_bool(eng, "scene.render.use_border") == Some(true) {
+        return Err("border");
+    }
+    if rna_str(eng, "scene.render.image_settings.color_depth").as_deref() != Some("8")
+        || !matches!(
+            rna_str(eng, "scene.render.image_settings.color_mode").as_deref(),
+            Some("RGB" | "RGBA")
+        )
+    {
+        return Err("png_settings");
+    }
+    let samples = match samples {
+        0 => rna_i32(eng, "scene.cycles.samples").unwrap_or(0),
+        n => n,
+    };
+    let samples = u32::try_from(samples)
+        .ok()
+        .filter(|n| *n > 0)
+        .ok_or("settings")?;
+    let side = |v: i32| u64::try_from(i64::from(v) * i64::from(percentage) / 100).unwrap_or(0);
+    let pixels = side(width) * side(height);
+    if pixels == 0 {
+        return Err("settings");
+    }
+    let (backend, _) = render_device_report(eng, "CYCLES", None);
+    let file = eng.file_path();
+    let scene = rna_str(eng, "scene.name").unwrap_or_default();
+    let mut probe = placement::Probe::new(
+        &[session, &file, &scene, &camera],
+        &backend,
+        pixels,
+        samples,
+    );
+    if params["farm"] == "auto" {
+        probe.can_split = farm::can_split(samples, pixels, side(height));
+    }
+    Ok(probe)
+}
+
+/// Where `farm: auto` renders this still. Only history decides between the placements; the
+/// cheap checks before it never start a broker or export a scene.
+#[cfg(feature = "farm")]
+fn auto_placement(
+    ctx: &CommandContext<'_>,
+    probe: &Result<placement::Probe, &'static str>,
+) -> placement::Decision {
+    if !ctx.config.farm {
+        return placement::Decision::local("farm_disabled");
+    }
+    let session = &ctx.state.session_id;
+    let probe = match probe {
+        Ok(probe) => probe,
+        Err(reason) => {
+            crate::render_plan::local_only(session, reason);
+            return placement::Decision::local(reason);
+        }
+    };
+    if let Some(reason) = crate::render_plan::with_client(|c| c.ineligible(session))
+        .unwrap_or(Some("broker_unavailable"))
+    {
+        return placement::Decision::local(reason);
+    }
+    placement::decide(probe)
+}
+
+/// The result's `farm` object of a split still a worker committed, and a warning when the
+/// worker's profile is not this machine's. `total` is the effective sample count, if known.
+#[cfg(feature = "farm")]
+fn split_report(
+    remote: &ba_protocol::farm::RemoteReceipt,
+    home: &str,
+    total: i32,
+) -> (Value, Option<String>) {
+    let (mut report, _) = farm::still_report(remote, home);
+    report["requested"] = json!(FarmMode::Split.as_str());
+    report["rendered_on"] = json!("split");
+    report["device"] = json!("MIXED");
+    report["devices"] = json!({"home": home, "worker": remote.device.backend()});
+    if let Some((home, worker)) = u32::try_from(total).ok().and_then(placement::split_samples) {
+        report["samples"] = json!({"home": home, "worker": worker});
+    }
+    let warning = (!remote.exact).then(|| {
+        format!(
+            "Rendered split between this machine's {home} and a worker's {} with a Cycles \
+             profile that differs: no pixel comparison was made, so it can differ from a local \
+             render.",
+            remote.device.backend()
+        )
+    });
+    (report, warning)
+}
+
+#[cfg(feature = "farm")]
+#[test]
+fn split_still_report_is_mixed_and_names_both_shares() {
+    use ba_protocol::farm::{Device, RemoteReceipt};
+    let receipt = RemoteReceipt {
+        device: Device::Optix,
+        worker: "ab".repeat(32),
+        exact: false,
+    };
+    let (report, warning) = split_report(&receipt, "METAL", 128);
+    assert_eq!(report["requested"], "split");
+    assert_eq!(report["rendered_on"], "split");
+    assert_eq!(report["device"], "MIXED");
+    assert_eq!(report["worker"], receipt.worker);
+    assert_eq!(
+        report["devices"],
+        json!({"home": "METAL", "worker": "OPTIX"})
+    );
+    assert_eq!(report["samples"], json!({"home": 42, "worker": 86}));
+    assert_eq!(report["pixel_comparison"], false);
+    assert_eq!(report["profile"], "mixed");
+    assert!(warning.unwrap().contains("no pixel comparison"));
+    let exact = RemoteReceipt {
+        exact: true,
+        ..receipt
+    };
+    let (report, warning) = split_report(&exact, "OPTIX", 0);
+    assert!(report.get("samples").is_none(), "unknown total: {report}");
+    assert!(warning.is_none());
+    assert_eq!(split_report(&exact, "OPTIX", 1).0.get("samples"), None);
+    assert_eq!(
+        split_report(&exact, "OPTIX", 2).0["samples"],
+        json!({"home": 1, "worker": 1})
+    );
+}
+
+/// `farm: auto` and `farm: split` against the real handler and real Blender, with only the
+/// broker scripted.
+#[cfg(all(test, feature = "farm"))]
+mod farm_placement_tests {
+    use super::*;
+    use ba_protocol::farm::{
+        Device, FarmClient, Outcome, RemoteReceipt, RenderLane, RunSpec, Unit,
+    };
+    use std::{cell::Cell, rc::Rc};
+
+    #[derive(Clone, Copy)]
+    enum Broker {
+        Worker(Device),
+        Declined,
+    }
+
+    struct Scripted(Broker, Rc<Cell<usize>>);
+
+    impl FarmClient for Scripted {
+        fn available(&self, _: &str) -> bool {
+            true
+        }
+        fn local_only(&self, _: &str, _: &'static str) {}
+        fn run(
+            &self,
+            spec: &RunSpec,
+            _: &[u8],
+            lane: &mut dyn RenderLane,
+        ) -> Result<Outcome, CommandError> {
+            self.1.set(self.1.get() + 1);
+            let Broker::Worker(device) = self.0 else {
+                return Ok(Outcome::Local("worker_unavailable"));
+            };
+            let unit = Unit {
+                ordinal: 0,
+                frame: spec.frames[0],
+                recipe_index: 0,
+            };
+            let [w, h] = spec.recipe.dimensions().unwrap();
+            let pixel = if matches!(
+                spec.recipe.product,
+                ba_protocol::farm::Product::Split { .. }
+            ) {
+                lane.started()?;
+                1f32.to_le_bytes()
+            } else {
+                [200, 40, 10, 255]
+            };
+            let pixels = pixel.repeat((w * h) as usize);
+            let png =
+                ba_imaging::encode_png_rgba8(w, h, &pixels, ba_imaging::PngChannels::Rgba).unwrap();
+            lane.verified(unit, &png, 9)?;
+            Ok(Outcome::Remote(RemoteReceipt {
+                device,
+                worker: "ef".repeat(32),
+                exact: false,
+            }))
+        }
+    }
+
+    type Render<'a> = dyn FnMut(Value) -> Result<Value, CommandError> + 'a;
+
+    /// One session (so one history key) on a 64x64 Cycles CPU scene with a scene camera.
+    fn session(
+        name: &'static str,
+        farm: bool,
+        broker: Broker,
+        test: impl FnOnce(&BlenderEngine, &mut Render<'_>, &Cell<usize>) + Send + 'static,
+    ) {
+        blender_sys::shared_engine(move |engine| {
+            engine.file_reset(64, 64, 1, 24).unwrap();
+            for (path, value) in [
+                ("scene.render.engine", "CYCLES"),
+                ("scene.cycles.device", "CPU"),
+                ("scene.render.image_settings.file_format", "PNG"),
+                ("scene.render.image_settings.color_depth", "8"),
+            ] {
+                engine.rna_set_str(path, value).unwrap();
+            }
+            {
+                use crate::handlers::asset::{
+                    Handles,
+                    rna::{Arg, R},
+                };
+                let _scope = Handles::acquire().unwrap();
+                let main = R::data().unwrap();
+                let name = Arg::Str("Shot");
+                let data = main.ptr("cameras").unwrap().make("new", &[name]).unwrap();
+                let camera = main
+                    .ptr("objects")
+                    .unwrap()
+                    .make("new", &[name, Arg::Ptr(data)])
+                    .unwrap();
+                R::context()
+                    .and_then(|c| c.ptr("scene")?.ptr("collection")?.ptr("objects"))
+                    .unwrap()
+                    .exec("link", &[Arg::Ptr(camera)])
+                    .unwrap();
+            }
+            set_camera_pointer(engine, "scene.camera", Some("Shot")).unwrap();
+            let calls = Rc::new(Cell::new(0));
+            let dir = tempfile::tempdir().unwrap();
+            let mut state = crate::SessionState::new(name);
+            let mut config = ba_protocol::BaConfig {
+                farm,
+                ..Default::default()
+            };
+            let registry = ba_spec::SpecRegistry::load_all();
+            let mut ctx = CommandContext {
+                engine,
+                state: &mut state,
+                config: &mut config,
+                registry: &registry,
+                registered_commands: &[],
+            };
+            crate::render_plan::install(Some(Box::new(Scripted(broker, calls.clone()))));
+            let mut n = 0;
+            let mut render = |extra: Value| {
+                n += 1;
+                let mut params = json!({"frame": 3, "width": 32, "height": 32, "samples": 3,
+                                        "attach": "none",
+                                        "path": dir.path().join(format!("still{n}.png"))});
+                params
+                    .as_object_mut()
+                    .unwrap()
+                    .extend(extra.as_object().unwrap().clone());
+                let result = handle_frame(&mut ctx, &params);
+                if let Ok(result) = &result {
+                    let schema = &ctx.registry.get("render.frame").unwrap().result_schema;
+                    let errors = ba_spec::validate_params(result, schema);
+                    assert!(errors.is_empty(), "{errors:?}\n{result}");
+                }
+                result
+            };
+            test(engine, &mut render, &calls);
+            crate::render_plan::install(None);
+            engine.file_reset(256, 256, 1, 24).unwrap();
+        });
+    }
+
+    #[test]
+    fn auto_measures_here_first_then_keeps_a_tiny_still_local() {
+        session(
+            "auto-cold",
+            true,
+            Broker::Worker(Device::Optix),
+            |_, render, calls| {
+                let result = render(json!({"farm": "auto"})).unwrap();
+                let farm = &result["farm"];
+                assert_eq!(farm["requested"], "auto", "{result}");
+                assert_eq!(farm["placement"], "local");
+                assert_eq!(farm["reason"], "cold_local_first");
+                assert_eq!(farm["rendered_on"], "home");
+                assert_eq!(farm["dispatched"], false);
+                assert_eq!(farm["history"]["local"], 0);
+                assert_eq!(result["warnings"], json!([]));
+                assert!(result.get("farm_ineligibility").is_none());
+                // The first render was measured: a still of a few milliseconds never pays for setup.
+                let result = render(json!({"farm": "auto"})).unwrap();
+                let farm = &result["farm"];
+                assert_eq!(farm["reason"], "predicted_local", "{result}");
+                assert_eq!(farm["history"]["local"], 1);
+                assert!(farm["estimate_ms"]["local"].is_u64());
+                assert!(
+                    farm["estimate_ms"]["remote"].as_u64() > farm["estimate_ms"]["local"].as_u64()
+                );
+                assert_eq!(calls.get(), 0, "auto never offered a losing still");
+                // The default stays plain local: no farm metadata.
+                let result = render(json!({})).unwrap();
+                assert!(result.get("farm").is_none() && result.get("farm_ineligibility").is_none());
+            },
+        );
+    }
+
+    #[test]
+    fn auto_gives_its_reason_when_it_cannot_place() {
+        session(
+            "auto-off",
+            false,
+            Broker::Worker(Device::Optix),
+            |_, render, calls| {
+                let result = render(json!({"farm": "auto"})).unwrap();
+                assert_eq!(result["farm"]["reason"], "farm_disabled", "{result}");
+                assert_eq!(result["farm"]["placement"], "local");
+                assert_eq!(calls.get(), 0);
+            },
+        );
+        session(
+            "auto-blocked",
+            true,
+            Broker::Worker(Device::Optix),
+            |_, render, calls| {
+                let result = render(json!({"farm": "auto", "film_transparent": true})).unwrap();
+                assert_eq!(result["farm"]["reason"], "overrides", "{result}");
+                assert!(result["farm"].get("estimate_ms").is_none());
+                assert_eq!(calls.get(), 0);
+            },
+        );
+    }
+
+    #[test]
+    fn auto_dispatches_what_history_predicts_wins_and_learns_a_fallback() {
+        session(
+            "auto-remote",
+            true,
+            Broker::Worker(Device::Optix),
+            |eng, render, calls| {
+                // The probe the handler builds for these params, seeded with a slow local render
+                // and a fast remote one.
+                let probe = still_probe(
+                    eng,
+                    "auto-remote",
+                    &json!({}),
+                    false,
+                    false,
+                    "PNG",
+                    false,
+                    [32, 32, 100],
+                    3,
+                )
+                .unwrap();
+                placement::record(&probe, placement::Observation::Local { wall_ms: 600_000.0 });
+                placement::record(
+                    &probe,
+                    placement::Observation::Remote {
+                        wall_ms: 5_000.0,
+                        render_ms: 1_000.0,
+                        backend: "OPTIX",
+                    },
+                );
+                let result = render(json!({"farm": "auto"})).unwrap();
+                assert_eq!(calls.get(), 1);
+                let farm = &result["farm"];
+                assert_eq!(farm["placement"], "remote", "{result}");
+                assert_eq!(farm["reason"], "predicted_faster");
+                assert_eq!(farm["requested"], "auto");
+                assert_eq!(farm["rendered_on"], "worker");
+                assert_eq!(farm["device"], "OPTIX");
+                assert_eq!(result["device"], "OPTIX");
+                assert_eq!(farm["history"]["remote"], 1);
+            },
+        );
+        session(
+            "auto-fallback",
+            true,
+            Broker::Declined,
+            |eng, render, calls| {
+                let probe = still_probe(
+                    eng,
+                    "auto-fallback",
+                    &json!({}),
+                    false,
+                    false,
+                    "PNG",
+                    false,
+                    [32, 32, 100],
+                    3,
+                )
+                .unwrap();
+                placement::record(&probe, placement::Observation::Local { wall_ms: 600_000.0 });
+                let result = render(json!({"farm": "auto"})).unwrap();
+                assert_eq!(calls.get(), 1, "the one run was offered once");
+                assert_ne!(result["farm"]["placement"], "local", "{result}");
+                assert_eq!(result["farm"]["rendered_on"], "home");
+                assert_eq!(result["farm"]["dispatched"], false);
+                assert_eq!(result["farm_ineligibility"]["reason"], "worker_unavailable");
+                // The fallback backs off instead of offering the next still again.
+                let result = render(json!({"farm": "auto"})).unwrap();
+                assert_eq!(result["farm"]["reason"], "recent_fallback", "{result}");
+                assert_eq!(calls.get(), 1);
+            },
+        );
+    }
+
+    #[test]
+    fn an_explicit_split_reports_both_shares_or_where_it_fell_back() {
+        session(
+            "split-ok",
+            true,
+            Broker::Worker(Device::Optix),
+            |_, render, calls| {
+                let result = render(json!({"farm": "split"})).unwrap();
+                assert_eq!(calls.get(), 1);
+                let farm = &result["farm"];
+                assert_eq!(farm["requested"], "split", "{result}");
+                assert_eq!(farm["rendered_on"], "split");
+                assert_eq!(farm["device"], "MIXED");
+                assert_eq!(farm["worker"], "ef".repeat(32));
+                assert_eq!(farm["pixel_comparison"], false);
+                assert_eq!(farm["samples"], json!({"home": 1, "worker": 2}));
+                assert_eq!(farm["devices"]["worker"], "OPTIX");
+                assert_eq!(result["device"], "MIXED");
+                assert_eq!(result["samples"], 3);
+                assert!(
+                    farm.get("placement").is_none(),
+                    "explicit: no auto decision"
+                );
+            },
+        );
+        session(
+            "split-declined",
+            true,
+            Broker::Declined,
+            |_, render, calls| {
+                let result = render(json!({"farm": "split"})).unwrap();
+                assert_eq!(calls.get(), 1);
+                assert_eq!(result["farm"]["requested"], "split", "{result}");
+                assert_eq!(result["farm"]["rendered_on"], "home");
+                assert_eq!(result["farm"]["dispatched"], false);
+                assert_eq!(result["device"], "CPU");
+            },
+        );
+    }
+}
+
 /// Render one frame at scene or per-call settings, or as a small fast preview (preset). PNG
 /// outputs are re-encoded from raw pixels so the preview and stats need no extra render; other
 /// formats are written by Blender directly.
@@ -2590,16 +3113,7 @@ pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
     check_freestyle_script_supported(eng)?;
 
     let preset = get_str(params, "preset")?.unwrap_or("scene");
-    let remote = match get_str(params, "farm")?.unwrap_or("local") {
-        "local" => false,
-        "remote" => true,
-        other => {
-            return Err(invalid(
-                format!("Unknown farm placement '{other}'"),
-                "Use local (the default) or remote.",
-            ));
-        }
-    };
+    let mode = FarmMode::parse(get_str(params, "farm")?)?;
     let simplify_override = get_i32(params, "simplify_subdiv")?;
     if let Some(simplify) = simplify_override {
         check_range("simplify_subdiv", simplify, -1, 12)?;
@@ -2745,51 +3259,110 @@ pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
             )
         })?;
     }
-    // farm remote: offer the scene's own still to a paired worker first. Everything that makes
-    // this call differ from the saved scene, and every output but PNG, renders locally.
+    // farm remote: offer the scene's own still to a paired worker first; split: render a third
+    // of its samples here and the rest on a worker; auto: let measured history choose local,
+    // remote or split. Everything that makes this call differ from the saved scene, and every
+    // output but PNG, renders locally. One placement is chosen before anything is dispatched.
     let mut farm_result = None;
     let mut farm_warnings = Vec::new();
     let mut farm_ineligibility = None;
+    let mut farm_decision: Option<Value> = None;
     #[cfg(feature = "farm")]
-    let still = if remote {
-        let mut report = farm::Report::default();
-        let blocker =
-            remote_still_blocker(params, preview.is_some(), fallback, &format).or_else(|| {
-                (auto_camera || rna_str(eng, "scene.camera").is_none()).then_some("auto_camera")
-            });
-        let still = match blocker {
-            Some(reason) => {
-                farm::still_stays_local(ctx, reason, &mut report);
-                None
+    let farm_started = Instant::now();
+    // The timing probe of a still auto could place: farm sessions learn from every one.
+    #[cfg(feature = "farm")]
+    let probe = (mode != FarmMode::Local || ctx.config.farm).then(|| {
+        still_probe(
+            eng,
+            &ctx.state.session_id,
+            params,
+            preview.is_some(),
+            fallback,
+            &format,
+            auto_camera,
+            [width, height, percentage],
+            samples,
+        )
+    });
+    #[cfg(feature = "farm")]
+    let mut report = farm::Report::default();
+    // Some(split) dispatches one remote (false) or split (true) run.
+    #[cfg(feature = "farm")]
+    let dispatch = match mode {
+        FarmMode::Local => None,
+        FarmMode::Remote | FarmMode::Split => {
+            let blocker = remote_still_blocker(params, preview.is_some(), fallback, &format)
+                .or_else(|| {
+                    (auto_camera || rna_str(eng, "scene.camera").is_none()).then_some("auto_camera")
+                });
+            match blocker {
+                Some(reason) => {
+                    farm::still_stays_local(ctx, reason, &mut report);
+                    None
+                }
+                None => Some(mode == FarmMode::Split),
             }
-            None => farm::run_still(
-                ctx,
-                frame,
-                [width, height, percentage],
-                samples,
-                &mut report,
-            )?,
-        };
-        farm_warnings = report.warnings;
-        farm_ineligibility = report.ineligibility;
-        still
-    } else {
-        None
+        }
+        FarmMode::Auto => {
+            let decision = match &probe {
+                Some(probe) => auto_placement(ctx, probe),
+                None => placement::Decision::local("farm_disabled"),
+            };
+            farm_decision = Some(decision.json());
+            match decision.choice {
+                placement::Choice::Local => None,
+                placement::Choice::Remote => Some(false),
+                placement::Choice::Split => Some(true),
+            }
+        }
     };
+    #[cfg(feature = "farm")]
+    let still = match dispatch {
+        Some(split) => farm::run_still(
+            ctx,
+            frame,
+            [width, height, percentage],
+            samples,
+            split,
+            &mut report,
+        )?,
+        None => None,
+    };
+    #[cfg(feature = "farm")]
+    let dispatch_ms = ms_since(farm_started);
+    #[cfg(feature = "farm")]
+    {
+        farm_warnings.extend(report.warnings);
+        if let Some(reason) = report.ineligibility {
+            farm_ineligibility = Some(reason);
+        }
+    }
     #[cfg(not(feature = "farm"))]
     let still: Option<std::convert::Infallible> = None;
     #[cfg(not(feature = "farm"))]
-    if remote {
-        farm_warnings.push("Rendered locally: this build has no render farm.".to_owned());
-        farm_ineligibility = Some(json!({"reason": "farm_unavailable"}));
+    match mode {
+        FarmMode::Local => {}
+        FarmMode::Auto => {
+            farm_decision = Some(json!({"placement": "local", "reason": "farm_unavailable"}));
+        }
+        FarmMode::Remote | FarmMode::Split => {
+            farm_warnings.push("Rendered locally: this build has no render farm.".to_owned());
+            farm_ineligibility = Some(json!({"reason": "farm_unavailable"}));
+        }
     }
     let mut exr_receipt = None;
     let border = window::border(eng);
     let crop = rna_bool(eng, "scene.render.use_crop_to_border") == Some(true);
     #[cfg(feature = "farm")]
     let rendered_remote = still.as_ref().and_then(|s| s.remote.clone());
+    #[cfg(feature = "farm")]
+    let split_detail = still.as_ref().and_then(|s| s.split.clone());
+    #[cfg(feature = "farm")]
+    let worker_render_ms = still.as_ref().map_or(0.0, |s| s.render_ms);
     // The farm ran this still, even if home rendered it after the worker could not.
     let farm_dispatched = still.is_some();
+    #[cfg(feature = "farm")]
+    let render_started = Instant::now();
     let (image, render_ms, bytes, encoded) = if let Some(still) = still {
         #[cfg(feature = "farm")]
         {
@@ -2905,6 +3478,39 @@ pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
             )
         }
     };
+    // Learn from what this still measured: the local path's wall time, or the farm run's.
+    #[cfg(feature = "farm")]
+    if ctx.config.farm
+        && let Some(Ok(probe)) = &probe
+    {
+        use placement::Observation;
+        let observation = match (dispatch, &rendered_remote) {
+            (Some(false), Some(receipt)) => Some(Observation::Remote {
+                wall_ms: dispatch_ms,
+                render_ms: worker_render_ms,
+                backend: receipt.device.backend(),
+            }),
+            (Some(true), Some(receipt)) => Some(Observation::Split {
+                wall_ms: dispatch_ms,
+                backend: receipt.device.backend(),
+            }),
+            // Declined before dispatch, or home rendered it inside the run.
+            (Some(_), None) => Some(Observation::Fallback),
+            (None, _) => None,
+        };
+        if let Some(observation) = observation {
+            placement::record(probe, observation);
+        }
+        // The ordinary local path rendered it (never after the farm run rendered it at home).
+        if !farm_dispatched {
+            placement::record(
+                probe,
+                Observation::Local {
+                    wall_ms: ms_since(render_started),
+                },
+            );
+        }
+    }
 
     // Always measure against the full display image. Encode only the one
     // picture going back to the caller; a numeric trial makes no preview.
@@ -2984,8 +3590,21 @@ pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
     // A worker's still reports the worker's backend; this machine's device did not render it.
     #[cfg(feature = "farm")]
     let (device_used, cpu_warning) = match &rendered_remote {
+        // A worker committed a split still: home and the worker each rendered part of its samples.
+        Some(receipt) if dispatch == Some(true) => {
+            let total = match samples {
+                0 => rna_i32(eng, "scene.cycles.samples").unwrap_or(0),
+                n => n,
+            };
+            let (mut report, warning) = split_report(receipt, &device_used, total);
+            report["requested"] = json!(mode.as_str());
+            farm_result = Some(report);
+            farm_warnings.extend(warning);
+            ("MIXED".to_owned(), None)
+        }
         Some(receipt) => {
-            let (report, warning) = farm::still_report(receipt, &device_used);
+            let (mut report, warning) = farm::still_report(receipt, &device_used);
+            report["requested"] = json!(mode.as_str());
             farm_result = Some(report);
             farm_warnings.extend(warning);
             (receipt.device.backend().to_owned(), None)
@@ -2996,17 +3615,29 @@ pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
     let rendered_here = rendered_remote.is_none();
     #[cfg(not(feature = "farm"))]
     let rendered_here = true;
-    if remote && rendered_here {
+    if mode != FarmMode::Local && rendered_here {
         farm_result = Some(json!({
-            "requested": "remote", "rendered_on": "home", "device": device_used,
+            "requested": mode.as_str(), "rendered_on": "home", "device": device_used,
             "dispatched": farm_dispatched,
         }));
+    }
+    #[cfg(feature = "farm")]
+    if let (Some(report), Some(detail)) = (farm_result.as_mut(), split_detail) {
+        report["split"] = detail;
+    }
+    // auto: what it chose and why, beside where the still actually rendered.
+    if let (Some(farm), Some(Value::Object(decision))) = (farm_result.as_mut(), farm_decision)
+        && let Some(farm) = farm.as_object_mut()
+    {
+        farm.extend(decision);
     }
     drop(_wireframe);
     drop(film);
     drop(camera);
     drop(view);
     drop(device);
+    #[cfg(feature = "farm")]
+    let rendered_here = rendered_here || dispatch == Some(true);
     let first_render_in_session = rendered_here && note_engine_render(&engine_name);
     if rendered_here {
         note_gpu_backend(eng);

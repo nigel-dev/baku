@@ -42,7 +42,28 @@ impl Device {
 pub enum Product {
     Sequence,
     Tile,
+    /// One disjoint Cycles sample range of a still: samples `[offset, offset + samples)` of a
+    /// render whose total is `total`, returned as scene-linear passes in a
+    /// [`SPLIT_PLANES`]-plane carrier PNG (see [`Recipe::dimensions`]), never display pixels.
+    /// The home combines the ranges by sample weight, then denoises and colour-manages once.
+    Split {
+        offset: u32,
+        total: u32,
+    },
 }
+
+impl Product {
+    /// Whether one unit is a whole image that any admitted profile may render (a sequence
+    /// frame or a sample range), as opposed to a contact-sheet tile.
+    pub fn portable(self) -> bool {
+        !matches!(self, Self::Tile)
+    }
+}
+
+/// Float planes of a [`Product::Split`] carrier, in order: Combined R, G, B, A; Denoising
+/// Normal X, Y, Z; Denoising Albedo R, G, B; the per-pixel sample fraction (Cycles' Debug
+/// Sample Count: samples taken / samples in the range).
+pub const SPLIT_PLANES: u32 = 11;
 
 /// Shared by recipe admission, result frames and the PNG decoder.
 pub const MAX_SIDE: u32 = 65_536;
@@ -63,7 +84,27 @@ pub struct Recipe {
 }
 
 impl Recipe {
+    /// The size of the PNG one unit returns: the picture, or for a [`Product::Split`] range its
+    /// carrier, `SPLIT_PLANES` picture-sized planes stacked top to bottom, one RGBA8 pixel per
+    /// little-endian f32. `None` when the recipe is outside the farm's bounds.
     pub fn dimensions(self) -> Option<[u32; 2]> {
+        let [w, h] = self.picture()?;
+        match self.product {
+            Product::Split { offset, total } => {
+                let end = offset.checked_add(self.samples)?;
+                let carrier = h.checked_mul(SPLIT_PLANES)?;
+                ((1..=65_536).contains(&total)
+                    && end <= total
+                    && carrier <= MAX_SIDE
+                    && u64::from(w) * u64::from(carrier) <= 64_000_000)
+                    .then_some([w, carrier])
+            }
+            Product::Sequence | Product::Tile => Some([w, h]),
+        }
+    }
+
+    /// The rendered picture's pixel size (width and height after the percentage).
+    pub fn picture(self) -> Option<[u32; 2]> {
         if !(1..=1000).contains(&self.percentage)
             || !(1..=65_536).contains(&self.samples)
             || !(1..=MAX_SIDE).contains(&self.width)
@@ -151,6 +192,12 @@ pub struct RemoteReceipt {
 pub trait RenderLane {
     fn render(&mut self, unit: Unit) -> Result<Vec<u8>, CommandError>;
     fn verified(&mut self, unit: Unit, png: &[u8], elapsed_ms: u64) -> Result<(), CommandError>;
+    /// Called once, after the broker has the scene and before the actor waits for its first
+    /// reply: work this lane does alongside the workers (a split still's home sample range).
+    /// An error abandons the run. Nothing is published from here.
+    fn started(&mut self) -> Result<(), CommandError> {
+        Ok(())
+    }
 }
 
 pub enum Outcome {
@@ -211,6 +258,49 @@ fn shared_placement_keeps_the_existing_run_encoding() {
     assert_eq!(remote["placement"], "remote");
     let parsed: RunSpec = serde_json::from_value(remote).unwrap();
     assert_eq!(parsed.placement, Placement::Remote);
+}
+
+#[test]
+fn a_split_range_returns_a_bounded_carrier_of_its_picture() {
+    let range = Recipe {
+        product: Product::Split {
+            offset: 10,
+            total: 32,
+        },
+        device: Device::Optix,
+        width: 1280,
+        height: 720,
+        percentage: 100,
+        samples: 22,
+    };
+    assert_eq!(range.picture(), Some([1280, 720]));
+    assert_eq!(range.dimensions(), Some([1280, 720 * SPLIT_PLANES]));
+    assert!(range.product.portable() && !Product::Tile.portable());
+    // The range must lie inside the total.
+    for (offset, samples, total) in [(10, 23, 32), (0, 1, 0), (u32::MAX, 1, 32), (0, 2, 65_537)] {
+        let bad = Recipe {
+            product: Product::Split { offset, total },
+            samples,
+            ..range
+        };
+        assert_eq!(bad.dimensions(), None, "{offset}+{samples} of {total}");
+    }
+    // A carrier must fit the PNG side and pixel bounds: 1080p fits, 4K UHD does not.
+    let full_hd = Recipe {
+        width: 1920,
+        height: 1080,
+        ..range
+    };
+    assert!(full_hd.dimensions().is_some());
+    let uhd = Recipe {
+        width: 3840,
+        height: 2160,
+        ..range
+    };
+    assert_eq!((uhd.picture().is_some(), uhd.dimensions()), (true, None));
+    // The variant round-trips through the IPC encoding.
+    let json = serde_json::to_value(range).unwrap();
+    assert_eq!(serde_json::from_value::<Recipe>(json).unwrap(), range);
 }
 
 #[test]

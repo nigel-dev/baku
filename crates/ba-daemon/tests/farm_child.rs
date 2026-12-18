@@ -302,35 +302,43 @@ fn cpu_child_enforces_containment_pixel_parity_and_export_policy() {
     for key in ["digest", "dirty", "filepath", "snapshots_count"] {
         assert_eq!(before[key], after[key], "{key}");
     }
-    for product in [Product::Sequence, Product::Tile] {
+    // A split still's sample range: its carrier of scene-linear passes must be bit-identical
+    // in the contained child and at home, as a sequence frame's pixels are.
+    let range = Product::Split {
+        offset: 1,
+        total: 4,
+    };
+    for product in [Product::Sequence, range, Product::Tile] {
         let recipe = Recipe {
             product,
             device: Device::Cpu,
             width: 256,
             height: 144,
             percentage: 100,
-            samples: 4,
+            samples: if product == range { 3 } else { 4 },
         };
+        let size = recipe.dimensions().unwrap();
         let unit = Unit {
             ordinal: 1,
             frame: 3,
             recipe_index: 0,
         };
-        let dir = root.path().join(format!("{product:?}"));
+        let name = format!("{product:?}").replace([' ', '{', '}', ':', ','], "");
+        let dir = root.path().join(&name);
         fs::create_dir(&dir).unwrap();
         let remote = cpu_child(&dir, &scene, &json!({"recipe":recipe,"unit":unit}));
         let home = render_farm_unit(
             &engine,
             recipe,
             unit,
-            &root.path().join(format!("home-{product:?}")),
+            &root.path().join(format!("home-{name}")),
         )
         .unwrap();
-        let checked = ba_farm::png::canonical(&home, [256, 144]).unwrap();
+        let checked = ba_farm::png::canonical(&home, size).unwrap();
         if let Some(remote) = remote {
             assert!(
-                ba_farm::png::canonical(&remote, [256, 144]).unwrap() == checked,
-                "child pixels changed"
+                ba_farm::png::canonical(&remote, size).unwrap() == checked,
+                "child pixels changed for {name}"
             );
         }
         fs::write(root.path().join("outside.png"), checked).unwrap();

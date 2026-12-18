@@ -359,6 +359,9 @@ farm
   External Baku Fluid and OpenVDB sequences travel with the scene (see physics).
   Pack other external assets. Previews and bakes stay local. Stills default to local.
   ba render.frame --farm remote --frame 12 offers one whole Cycles PNG to a paired worker.
+  --farm auto learns from local and worker timings; farm.placement is its prediction.
+  --farm split combines disjoint sample ranges before denoising. Use one view layer,
+  at least two samples and no compositor. Check farm.split for the actual ranges.
   Use the scene camera and device. No local comparison runs, even for a different GPU.
   Check farm.rendered_on and farm_ineligibility for local fallback.
 

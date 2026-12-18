@@ -29,6 +29,15 @@ use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+mod split;
+
+pub(super) fn can_split(samples: u32, pixels: u64, height: u64) -> bool {
+    let planes = u64::from(ba_protocol::farm::SPLIT_PLANES);
+    height * planes <= u64::from(ba_protocol::farm::MAX_SIDE)
+        && pixels * planes <= 64_000_000
+        && split::blocker(samples).is_none()
+}
+
 /// Smallest unit (in pixels) worth distributing: below it, staging and transfer cost more than
 /// the render.
 const MIN_FARM_UNIT_PIXELS: u64 = 16_384;
@@ -108,7 +117,8 @@ fn only_8_bit_colour_sequences_can_be_distributed() {
 /// `ba_render_frames` into the fresh, private `dir` (never a user path) and read back as the exact
 /// PNG the local sequence path would write, so `frame_####` names, colour modes, frame-dependent
 /// settings and negative frames need no re-encoding. A [`Product::Tile`] renders through the
-/// pixel path and is encoded as a lossless RGBA PNG.
+/// pixel path and is encoded as a lossless RGBA PNG. A [`Product::Split`] sample range renders
+/// its scene-linear passes into `dir` and returns them as the range's carrier (see `split`).
 ///
 /// This is the primitive the daemon's render child calls: no session state, no user output path,
 /// no camera override and no format written to the scene beyond the shim's own guard.
@@ -155,6 +165,7 @@ pub fn render_farm_unit(
     let rendered = match recipe.product {
         Product::Sequence => render_sequence_unit(eng, recipe, unit.frame, dir),
         Product::Tile => render_tile_unit(eng, recipe, dims, unit.frame),
+        Product::Split { .. } => split::render_split_unit(eng, recipe, unit.frame, dir),
     };
     // One slot per unit: give it back before the next unit queues, never across transfer.
     gpu::release_slot();
@@ -1010,8 +1021,12 @@ pub(super) struct Still {
     pub png: Vec<u8>,
     pub render_ms: f64,
     /// The worker that rendered it; None when the home lane rendered it after the farm run had
-    /// started (the worker failed, yielded or did not take it in time).
+    /// started (the worker failed, yielded or did not take it in time). For a split still,
+    /// Some only when the worker's sample range was rendered and verified on the worker.
     pub remote: Option<RemoteReceipt>,
+    /// A split still's sample ranges: `total_samples`, `home_samples` and `worker_samples` as
+    /// `[start, end)`, `worker_range_rendered_on` ("worker" or "home"), `denoised`, `adaptive`.
+    pub split: Option<Value>,
 }
 
 /// The result's `farm` object, and a warning when the worker's profile is not this machine's.
@@ -1071,11 +1086,19 @@ fn remote_still_report_names_the_worker_and_warns_only_when_mixed() {
 /// a remote-first still never renders. Asking for `remote` accepts, for this one still, any
 /// worker the home's existing trust, ABI and mixed-profile policy admits, without a pixel
 /// comparison; a mixed profile is reported and warned about. Sequences are unchanged.
+///
+/// `split`: render the still concurrently here and on the worker over disjoint sample ranges
+/// (home first, `max(1, total / 3)` samples; the worker the rest), combined in scene-linear by
+/// sample weight, then denoised and colour-managed once here (module `split`). A scene whose
+/// result a split cannot reproduce (compositor, sequencer, Freestyle, several view layers, fewer
+/// than two samples, passes over the transfer bound) renders on the ordinary local path with its
+/// reason. `remote` is Some only when the worker's range was rendered on the worker.
 pub(super) fn run_still(
     ctx: &CommandContext<'_>,
     frame: i32,
     [width, height, percentage]: [i32; 3],
     samples: i32,
+    split: bool,
     report: &mut Report,
 ) -> Result<Option<Still>, CommandError> {
     let session = ctx.state.session_id.clone();
@@ -1132,6 +1155,18 @@ pub(super) fn run_still(
             return Ok(None);
         }
     };
+    let ranges = if split {
+        match split::blocker(recipe.samples).map_or_else(|| split::recipes(recipe), Err) {
+            Ok(ranges) => Some(ranges),
+            Err(reason) => {
+                render_plan::local_only(&session, reason);
+                report.local(reason, split::local_warning(reason));
+                return Ok(None);
+            }
+        }
+    } else {
+        None
+    };
     if crate::render_flush::prepare(eng).is_err() {
         stay_local(&session, "edit_buffers", report);
         return Ok(None);
@@ -1147,6 +1182,17 @@ pub(super) fn run_still(
             return Ok(None);
         }
     };
+    if let Some(ranges) = ranges {
+        return split::run(
+            eng,
+            &session,
+            &ctx.state.scratch_dir,
+            frame,
+            ranges,
+            &scene,
+            report,
+        );
+    }
     let stage = TempDir(unique_path(&ctx.state.scratch_dir, "ba-farm-still"));
     let mut lane = FarmLane::new(eng, recipe, vec![frame], stage.path().to_path_buf())?;
     // Explicit: a remote still is never compared with a home frame.
@@ -1187,6 +1233,7 @@ pub(super) fn run_still(
         png: lane.read(0)?,
         render_ms: lane.elapsed()[0] as f64,
         remote,
+        split: None,
     }))
 }
 
