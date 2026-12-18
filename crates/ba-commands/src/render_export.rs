@@ -210,7 +210,7 @@ pub fn seal(engine: &BlenderEngine, scratch: &Path) -> Result<memmap2::Mmap, &'s
 }
 
 /// Expire on access. Don't let an idle renderer pin a multi-GiB staging file.
-const STILL_SEAL_TTL: std::time::Duration = std::time::Duration::from_secs(600);
+pub const STILL_SEAL_TTL: std::time::Duration = std::time::Duration::from_secs(600);
 const MAX_CACHED_SEAL: usize = 512 << 20;
 
 /// What the renderer process proved about the scene it just loaded or patched, before it ran a

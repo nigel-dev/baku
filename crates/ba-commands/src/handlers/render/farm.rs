@@ -1088,7 +1088,13 @@ pub(super) fn run_still(
         );
         return Ok(None);
     }
-    if !report.ready(&session) {
+    // The 1 Hz snapshot can still show the previous still's lease. The broker
+    // checks actual availability again before asking for any scene bytes.
+    if let Some(reason) =
+        render_plan::with_client(|c| c.ineligible(&session)).unwrap_or(Some("broker_unavailable"))
+        && reason != "worker_busy"
+    {
+        report.local(reason, render_plan::local_warning(reason));
         return Ok(None);
     }
     let eng = ctx.engine;
@@ -1299,6 +1305,7 @@ fn farm_plan_names_oversized_texture_before_worker_dispatch() {
 #[cfg(test)]
 #[derive(Clone, Copy)]
 enum Script {
+    BusySnapshot,
     /// A worker on this backend rendered it and the broker verified it.
     Worker(Device, bool),
     /// No lease was issued: the ordinary local path must render it.
@@ -1332,6 +1339,9 @@ fn remote_still_in(
         fn available(&self, _: &str) -> bool {
             true
         }
+        fn ineligible(&self, _: &str) -> Option<&'static str> {
+            matches!(self.0, Script::BusySnapshot).then_some("worker_busy")
+        }
         fn local_only(&self, _: &str, _: &'static str) {}
         fn run(
             &self,
@@ -1351,6 +1361,7 @@ fn remote_still_in(
                 recipe_index: 0,
             };
             let (device, exact) = match self.0 {
+                Script::BusySnapshot => (Device::Optix, false),
                 Script::Declined => return Ok(Outcome::Local("worker_unavailable")),
                 Script::Cancelled => {
                     return Err(CommandError::new(
@@ -1458,6 +1469,9 @@ fn still_params(extra: Value) -> Value {
 
 #[test]
 fn a_remote_still_reports_the_backend_the_worker_used() {
+    let (result, calls, _) = remote_still(Script::BusySnapshot, still_params(json!({})));
+    assert_eq!(calls, 1);
+    assert_eq!(result.unwrap()["farm"]["rendered_on"], "worker");
     let (result, calls, pixel) = remote_still(
         Script::Worker(Device::Optix, false),
         still_params(json!({"width": 48, "height": 48, "samples": 2})),

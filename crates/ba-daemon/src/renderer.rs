@@ -563,6 +563,10 @@ impl Replica {
     /// and with no time limit of its own. Without pressure nothing is given back, so renders that
     /// come back to back keep their data.
     fn release_under_pressure(&mut self, idle: Duration) {
+        #[cfg(feature = "farm")]
+        if idle >= ba_commands::render_export::STILL_SEAL_TTL {
+            self.disarm_still();
+        }
         if !gpu::holds_render_data() {
             self.render_data = None;
             return;

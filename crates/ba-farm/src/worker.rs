@@ -460,9 +460,9 @@ impl<R: Renderer> Worker<R> {
                 return Ok(());
             }
             let mut busy = self.renderer.busy();
-            let stale = warm
-                .as_ref()
-                .is_some_and(|w| busy || w.since.elapsed() >= WARM_IDLE);
+            let stale = warm.as_ref().is_some_and(|w| {
+                busy || w.since.elapsed() >= WARM_IDLE || !self.renderer.carries(w.recipe)
+            });
             if (busy && warmed) || stale {
                 warm = None;
                 self.renderer.retire().await;
@@ -572,7 +572,7 @@ impl<R: Renderer> Worker<R> {
             };
             // Only an identical offer may meet the previous offer's lane.
             // Any other offer retires it before staging or disk checks.
-            let carry = warm.take_if(|w| w.offered(&offered));
+            let carry = warm.take_if(|w| w.offered(&offered) && self.renderer.carries(w.recipe));
             if warm.take().is_some() {
                 self.renderer.retire().await;
                 warmed = false;
@@ -656,12 +656,7 @@ impl<R: Renderer> Worker<R> {
         } = offered;
         let offer = scope.offer;
         self.status.lock().unwrap().refusal = None;
-        // A carried offer stages no new bytes; only the quota still applies.
-        let free = match carry {
-            Some(_) => Ok(u64::MAX),
-            None => fs2::available_space(&self.spool),
-        };
-        let Ok(free) = free else {
+        let Ok(free) = fs2::available_space(&self.spool) else {
             self.status.lock().unwrap().refusal = Some(json!({"reason":"cache_unavailable"}));
             link.send(Message::Decline {
                 offer,
@@ -670,6 +665,8 @@ impl<R: Renderer> Worker<R> {
             .await?;
             return Ok(None);
         };
+        // Only the spool is guaranteed to survive if the child retires during staging.
+        let free = free.saturating_add(carry.map_or(0, |warm| warm.len));
         if let Some((quota, required, available)) =
             capacity(logical, self.quota, free, self.runtime_bytes)
         {
