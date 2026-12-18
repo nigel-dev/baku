@@ -71,8 +71,14 @@ and the CPU lane start one child per unit. A GPU lane stages and starts
 one child for the first unit of a prepared offer. That child opens and
 verifies the sealed scene once, then renders later units of the same
 scene and recipe; each unit is admitted separately and returns one
-bounded receipt and frame. The whole job is killed at the end of the
-offer, on cancellation, disconnect, local priority or residency pressure,
+bounded receipt and frame. A clean release can keep a Windows GPU lane
+warm for another standard sequence or whole still on the **same connection**.
+The descriptor and recipe must match, and the worker rechecks the spool
+file's length and SHA-256 against the authenticated manifest before reuse.
+Home can reuse one exact copy up to 512 MiB for ten minutes on an unchanged
+renderer revision. Neither side caches rendered pixels. Every new request
+still needs a valid session grant. The job is killed on a different offer,
+cancellation, disconnect, local priority or residency pressure,
 a failed or invalid unit, a child exit, two idle minutes, after half its
 CPU-time budget or above 7/8 of its memory limit; the next unit starts a
 fresh child. A reused child that dies at its job limit yields its unit

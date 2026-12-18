@@ -1088,3 +1088,233 @@ async fn remote_first_still_falls_back_home_after_an_invalid_result() -> Result<
     a.stop().await?;
     rig.server.shutdown().await
 }
+
+/// A renderer that keeps a warm lane across offers, like the Windows GPU
+/// launcher. It records each unit's spool path and every retirement.
+#[derive(Default)]
+struct Keep {
+    scenes: std::sync::Mutex<Vec<std::path::PathBuf>>,
+    retired: AtomicUsize,
+    fail: AtomicBool,
+    busy: AtomicBool,
+}
+
+struct Carry(Arc<Keep>);
+impl Renderer for Carry {
+    async fn retire(&self) {
+        self.0.retired.fetch_add(1, SeqCst);
+    }
+    fn carries(&self, recipe: Recipe) -> bool {
+        recipe.product == Product::Sequence
+    }
+    fn busy(&self) -> bool {
+        self.0.busy.load(SeqCst)
+    }
+    async fn render(
+        &self,
+        scene: Arc<tempfile::TempPath>,
+        _: Recipe,
+        unit: Unit,
+        _: CancellationToken,
+    ) -> Result<Vec<u8>, Reason> {
+        self.0.scenes.lock().unwrap().push(scene.to_path_buf());
+        if self.0.fail.load(SeqCst) {
+            return Err(Reason::Failed);
+        }
+        Ok(pixels(unit.ordinal))
+    }
+}
+
+struct Warmed {
+    worker: Arc<Worker<Carry>>,
+    keep: Arc<Keep>,
+    task: JoinHandle<Result<()>>,
+}
+
+impl Warmed {
+    fn scenes(&self) -> Vec<std::path::PathBuf> {
+        self.keep.scenes.lock().unwrap().clone()
+    }
+    fn carried(&self) -> u64 {
+        self.worker.snapshot()["workers"][0]["warm_offers"]
+            .as_u64()
+            .unwrap()
+    }
+    fn input(&self) -> u64 {
+        self.worker.snapshot()["workers"][0]["input_bytes_sent"]
+            .as_u64()
+            .unwrap()
+    }
+    async fn idle(&self, rig: &Rig) -> Result<()> {
+        let id = self.worker.id().to_string();
+        wait(|| {
+            rig.home.snapshot()["workers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|p| p["id"] == id && p["state"] == "idle")
+        })
+        .await
+    }
+}
+
+async fn pair_warm(rig: &Rig, name: &str) -> Result<Warmed> {
+    let keep = Arc::new(Keep::default());
+    let worker = Arc::new(
+        Worker::bind(
+            trust(rig.dir.path(), name, Role::Worker)?,
+            LAN,
+            rig.dir.path().join(format!("{name}-cas")),
+            CPU,
+            Carry(keep.clone()),
+        )
+        .await?,
+    );
+    let ticket = rig
+        .home
+        .host(worker.id(), GENERATION, rig.server.address()?)?
+        .context("invite")?;
+    let session = worker.connect(Some(&ticket.encode())).await?;
+    let peer = worker.clone();
+    let task = tokio::spawn(async move { peer.serve(session).await });
+    let warmed = Warmed { worker, keep, task };
+    warmed.idle(rig).await?;
+    Ok(warmed)
+}
+
+fn other_scene() -> Vec<u8> {
+    let mut data = scene();
+    data[40_000] ^= 1;
+    data
+}
+
+/// One remote still of `frame`; returns how many units home rendered.
+async fn still_of(rig: &Rig, frame: i32, bytes: Vec<u8>) -> Result<usize> {
+    let mut run = rig
+        .home
+        .start(
+            RunSpec {
+                frames: vec![frame],
+                ..still()
+            },
+            GENERATION,
+            bytes,
+        )?
+        .context("no eligible peers")?;
+    let mut home = 0;
+    timeout(WAIT, async {
+        loop {
+            match run.next().await? {
+                Event::Render { attempt, unit } => {
+                    home += 1;
+                    run.rendered(attempt, unit, pixels(unit.ordinal), 3).await?;
+                }
+                Event::Verified { unit, .. } => ensure!(unit.frame == frame, "wrong frame"),
+                Event::Complete => return Ok(home),
+            }
+        }
+    })
+    .await?
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn identical_stills_reuse_the_warm_lane_only_on_one_connection() -> Result<()> {
+    let rig = Rig::new().await?;
+    let w = pair_warm(&rig, "warm").await?;
+    assert_eq!(still_of(&rig, 7, scene()).await?, 0);
+    assert_eq!(
+        w.keep.retired.load(SeqCst),
+        0,
+        "a clean still keeps its lane"
+    );
+    let input = w.input();
+    w.idle(&rig).await?;
+
+    // Another frame of the byte-identical scene and recipe: same spool
+    // handle, no retirement, no scene transfer.
+    assert_eq!(still_of(&rig, 3, scene()).await?, 0);
+    let scenes = w.scenes();
+    assert_eq!(scenes.len(), 2);
+    assert_eq!(scenes[0], scenes[1], "the verified scene was carried");
+    assert_eq!(w.keep.retired.load(SeqCst), 0);
+    assert_eq!(w.carried(), 1);
+    assert!(w.input() - input < scene().len() as u64 / 4);
+    w.idle(&rig).await?;
+
+    // A different scene retires the lane before staging and starts cold.
+    assert_eq!(still_of(&rig, 7, other_scene()).await?, 0);
+    let scenes = w.scenes();
+    assert_ne!(scenes[2], scenes[0]);
+    assert_eq!(w.keep.retired.load(SeqCst), 1);
+    assert_eq!(w.carried(), 1);
+    w.idle(&rig).await?;
+
+    // Revocation ends the connection, which retires whatever was kept.
+    assert!(rig.home.revoke(&w.worker.id().to_string())?);
+    wait(|| w.task.is_finished()).await?;
+    assert_eq!(w.keep.retired.load(SeqCst), 2);
+    w.worker.shutdown().await?;
+    rig.server.shutdown().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn failed_or_pressured_stills_never_leave_a_warm_lane() -> Result<()> {
+    let rig = Rig::new().await?;
+    let w = pair_warm(&rig, "warm").await?;
+    w.keep.fail.store(true, SeqCst);
+    assert_eq!(still_of(&rig, 7, scene()).await?, 1, "home fell back");
+    let failed = w.keep.retired.load(SeqCst);
+    assert!(failed >= 1, "a failed unit retires the lane");
+    w.keep.fail.store(false, SeqCst);
+    w.idle(&rig).await?;
+
+    // The failed offer kept nothing: the identical still stages afresh.
+    let home = still_of(&rig, 7, scene()).await?;
+    assert_eq!(home, 0, "{}\n{}", rig.home.snapshot(), w.worker.snapshot());
+    assert_eq!(w.carried(), 0);
+    let scenes = w.scenes();
+    assert_ne!(scenes.last(), scenes.first());
+    w.idle(&rig).await?;
+    assert_eq!(still_of(&rig, 9, scene()).await?, 0);
+    assert_eq!(w.carried(), 1);
+    let carried = w.keep.retired.load(SeqCst);
+    w.idle(&rig).await?;
+
+    // Local pressure between offers retires the kept lane at once, and
+    // the next identical still starts cold.
+    w.keep.busy.store(true, SeqCst);
+    wait(|| w.keep.retired.load(SeqCst) > carried).await?;
+    let id = w.worker.id().to_string();
+    wait(|| {
+        rig.home.snapshot()["workers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["id"] == id && p["state"] == "yielded")
+    })
+    .await?;
+    w.keep.busy.store(false, SeqCst);
+    w.idle(&rig).await?;
+    assert_eq!(still_of(&rig, 7, scene()).await?, 0);
+    assert_eq!(w.carried(), 1, "pressure dropped the warm scene");
+    let scenes = w.scenes();
+    assert_ne!(scenes[scenes.len() - 1], scenes[scenes.len() - 2]);
+    w.task.abort();
+    let _ = w.task.await;
+    w.worker.shutdown().await?;
+    rig.server.shutdown().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_renderer_that_does_not_carry_retires_after_every_offer() -> Result<()> {
+    let rig = Rig::new().await?;
+    let a = rig.pair("a").await?;
+    for frame in [7, 3] {
+        assert_eq!(still_of(&rig, frame, scene()).await?, 0);
+        wait(|| rig.home.ready(GENERATION, Device::Cpu)).await?;
+    }
+    assert_eq!(a.worker.snapshot()["workers"][0]["warm_offers"], 0);
+    assert_eq!(a.lane.calls.load(SeqCst), 2);
+    a.stop().await?;
+    rig.server.shutdown().await
+}

@@ -1,4 +1,4 @@
-//! One retained Windows GPU render child per prepared offer.
+//! One retained Windows GPU render child per sealed scene and recipe.
 //!
 //! The factory probe stays single use. The offer's first cold unit starts a
 //! child under the unchanged boundary: per-job AppContainer, restricted
@@ -12,6 +12,14 @@
 //! spent CPU or memory budget, idle limit or offer end kills the whole job.
 //! A reused lane that dies at its budget yields the unit instead of failing
 //! it; a cold lane's failure is reported as before.
+//!
+//! The one exception to the offer end: after a clean release of a standard
+//! sequence offer the worker may keep the lane parked (see
+//! `Renderer::carries`). A later offer on the same connection reaches it
+//! only if the worker hands over the very same spool handle, which it does
+//! only after the descriptor, re-hashed scene bytes and recipe all match.
+//! A freshly staged handle, even for identical bytes, never matches, so a
+//! new connection or trust domain always starts cold.
 use super::child::Done;
 use std::{
     collections::VecDeque,
@@ -208,6 +216,17 @@ impl<L: Retained> Pool<L> {
     }
 }
 
+/// A lane serves only the exact spool handle and recipe it was started for.
+/// Handle identity, not path or content, keys reuse: the worker keeps one
+/// handle alive only within one connection and only for verified bytes.
+#[cfg(any(windows, test))]
+fn same_job(
+    kept: (&Arc<tempfile::TempPath>, ba_farm::Recipe),
+    offered: (&Arc<tempfile::TempPath>, ba_farm::Recipe),
+) -> bool {
+    Arc::ptr_eq(kept.0, offered.0) && kept.1 == offered.1
+}
+
 /// The child's receipt must name exactly the unit that was sent.
 #[cfg(any(windows, test))]
 fn receipt(unit: ba_farm::Unit, done: &Done) -> anyhow::Result<()> {
@@ -374,7 +393,7 @@ mod native {
         }
 
         fn serves(&self, scene: &Arc<tempfile::TempPath>, recipe: Recipe) -> bool {
-            Arc::ptr_eq(&self.scene, scene) && self.recipe == recipe
+            super::same_job((&self.scene, self.recipe), (scene, recipe))
         }
 
         /// `Ok(None)` is local priority, cancellation, pressure or a reused
@@ -802,6 +821,61 @@ mod tests {
         bytes.extend_from_slice(&height.to_be_bytes());
         bytes.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0]);
         bytes
+    }
+
+    #[test]
+    fn only_the_same_kept_handle_and_recipe_reach_a_parked_lane() {
+        let dir = tempfile::tempdir().unwrap();
+        let handle = || {
+            let path = tempfile::NamedTempFile::new_in(dir.path())
+                .unwrap()
+                .into_temp_path();
+            std::fs::write(&path, b"identical sealed bytes").unwrap();
+            Arc::new(path)
+        };
+        let kept = handle();
+        assert!(same_job((&kept, recipe()), (&kept.clone(), recipe())));
+        // A re-staged copy of the very same bytes (another offer that was
+        // not carried, or another connection) never meets the lane.
+        let fresh = handle();
+        assert!(!same_job((&kept, recipe()), (&fresh, recipe())));
+        for changed in [
+            Recipe {
+                samples: 17,
+                ..recipe()
+            },
+            Recipe {
+                product: ba_protocol::farm::Product::Tile,
+                ..recipe()
+            },
+            Recipe {
+                device: Device::Cuda,
+                ..recipe()
+            },
+        ] {
+            assert!(!same_job((&kept, recipe()), (&kept, changed)));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_carried_lane_survives_between_offers_until_any_retirement() {
+        // No offer-end retirement: the next identical offer takes the lane.
+        let pool = Pool::default();
+        let (first, probe) = lane(1);
+        park(&pool, first, || false, LONG);
+        tokio::time::sleep(POLL * 2).await;
+        let (reuse, previous, out) = pool.take(|lane: &Fake| lane.job == 1);
+        assert!(reuse.is_some() && previous.is_none());
+        assert!(pool.park(reuse.unwrap(), &out, || false, LONG).is_none());
+        drop(out);
+        // A different offer (or pressure, disconnect, failure) retires it.
+        let (reuse, previous, _out) = pool.take(|lane: &Fake| lane.job == 2);
+        assert!(reuse.is_none());
+        if let Some(previous) = previous {
+            previous.stop();
+        }
+        assert_eq!(probe.stopped.load(Ordering::SeqCst), 1);
+        assert!(!pool.holds());
     }
 
     #[test]

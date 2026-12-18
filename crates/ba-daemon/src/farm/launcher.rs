@@ -177,10 +177,19 @@ impl Renderer for Launcher {
             self.pool.retire().await;
         }
     }
-    /// The offer, connection or idle lane ended. Kill any retained child.
+    /// The offer (unless carried), connection or idle lane ended, or local
+    /// pressure arrived. Kill any retained child.
     #[cfg(windows)]
     async fn retire(&self) {
         self.pool.retire().await;
+    }
+    /// A clean offer end may leave the retained GPU child parked for the
+    /// next identical offer on the same connection. The worker re-verifies
+    /// the scene and passes the same spool handle, which is the only key
+    /// the pool accepts. Split products and the CPU lane always retire.
+    #[cfg(windows)]
+    fn carries(&self, recipe: Recipe) -> bool {
+        carried(self.device, recipe) && self.ready.load(Ordering::Acquire) && self.pool.holds()
     }
     async fn warmup(&self) -> Result<(), Reason> {
         if self.ready.load(Ordering::Acquire) {
@@ -351,6 +360,45 @@ impl Launcher {
         .await
         .map_err(|_| Reason::Failed)?
     }
+}
+
+/// Only a standard sequence (or still) recipe on this exact GPU lane may
+/// keep its retained child across offers.
+#[cfg(any(windows, test))]
+fn carried(device: Device, recipe: Recipe) -> bool {
+    device != Device::Cpu
+        && recipe.device == device
+        && recipe.product == ba_farm::Product::Sequence
+        && recipe.dimensions().is_some()
+}
+
+#[test]
+fn only_standard_gpu_sequences_carry_a_lane_across_offers() {
+    let recipe = Recipe {
+        product: ba_farm::Product::Sequence,
+        device: Device::Optix,
+        width: 64,
+        height: 64,
+        percentage: 100,
+        samples: 1,
+    };
+    assert!(carried(Device::Optix, recipe));
+    assert!(!carried(Device::Cuda, recipe), "another backend");
+    let cpu = Recipe {
+        device: Device::Cpu,
+        ..recipe
+    };
+    assert!(!carried(Device::Cpu, cpu), "the CPU lane is never retained");
+    let tile = Recipe {
+        product: ba_farm::Product::Tile,
+        ..recipe
+    };
+    assert!(!carried(Device::Optix, tile), "split products never carry");
+    let invalid = Recipe {
+        percentage: 0,
+        ..recipe
+    };
+    assert!(!carried(Device::Optix, invalid));
 }
 
 fn disk_full(error: &anyhow::Error) -> bool {

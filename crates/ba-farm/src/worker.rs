@@ -1,7 +1,7 @@
 //! A worker dials one pinned home. The launcher sees a private verified
 //! spool and a closed numeric recipe, never control frames or peer paths.
 use crate::{
-    CancellationToken, Hash, Id, Recipe, Unit,
+    CancellationToken, Hash, Id, Product, Recipe, Unit,
     broker::Cohort,
     endpoint::Network,
     invite::Invite,
@@ -39,6 +39,14 @@ pub trait Renderer: Send + Sync + 'static {
     }
     fn contained(&self) -> bool {
         true
+    }
+    /// Whether a clean offer end may leave this renderer's warm lane in
+    /// place instead of retiring it. The worker then hands the lane the
+    /// exact same scene handle again only for a later offer on the same
+    /// connection whose descriptor, verified scene bytes and recipe are
+    /// identical. Every other offer end, offer or connection still retires.
+    fn carries(&self, _recipe: Recipe) -> bool {
+        false
     }
     fn busy(&self) -> bool;
     fn render(
@@ -85,6 +93,8 @@ struct Status {
     leased: Vec<i32>,
     input: u64,
     hits: u64,
+    /// Offers that reused the previous offer's warm lane.
+    carried: u64,
     refusal: Option<Value>,
 }
 
@@ -110,6 +120,69 @@ struct Work {
     scene: Arc<tempfile::TempPath>,
     recipe: Recipe,
     traffic: Traffic,
+    /// The verified bytes behind `scene`.
+    len: u64,
+    sha256: Hash,
+}
+
+/// A worker-side lane may idle this long between offers of the same scene.
+const WARM_IDLE: Duration = Duration::from_secs(120);
+
+/// The verified scene and certified recipe of the last cleanly ended offer
+/// on this connection, kept only while the renderer holds a warm lane for
+/// it. It never outlives `pull`, so it cannot cross a connection or trust.
+struct Warm {
+    /// The offer's descriptor identity, compared before any staging.
+    offer: Offered,
+    /// The assembled bytes, re-verified before they are reused.
+    len: u64,
+    sha256: Hash,
+    recipe: Recipe,
+    scene: Arc<tempfile::TempPath>,
+    since: Instant,
+}
+
+/// What an offer claims before staging: its descriptor and recipe hashes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Offered {
+    descriptor: Hash,
+    descriptor_len: u64,
+    recipe: Hash,
+    logical: u64,
+}
+
+impl Warm {
+    /// Only an identical, unexpired offer can carry a lane.
+    fn offered(&self, offer: &Offered) -> bool {
+        self.offer == *offer && self.len == offer.logical && self.since.elapsed() < WARM_IDLE
+    }
+
+    /// The decoded descriptor must name exactly the kept bytes and recipe.
+    fn describes(&self, manifest: &Manifest) -> bool {
+        manifest.len == self.len
+            && manifest.sha256 == self.sha256
+            && manifest.recipe == self.recipe
+            && manifest.recipe.product == Product::Sequence
+    }
+}
+
+/// Streams a kept spool file and returns its length and SHA-256.
+async fn digest_file(path: &std::path::Path) -> Result<(u64, Hash)> {
+    use sha2::{Digest, Sha256};
+    use tokio::io::AsyncReadExt;
+    let mut file = tokio::fs::File::open(path).await?;
+    let mut hash = Sha256::new();
+    let mut buf = vec![0; 1 << 20];
+    let mut len = 0u64;
+    loop {
+        let n = file.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        len += n as u64;
+        hash.update(&buf[..n]);
+    }
+    Ok((len, hash.finalize().into()))
 }
 
 impl<R: Renderer> Worker<R> {
@@ -143,6 +216,7 @@ impl<R: Renderer> Worker<R> {
                 leased: vec![],
                 input: 0,
                 hits: 0,
+                carried: 0,
                 refusal: None,
             }),
         })
@@ -220,7 +294,7 @@ impl<R: Renderer> Worker<R> {
             "id":self.id().to_string(),"cycles":self.cohort.device.backend(),
             "state":s.state,"reason":s.reason,"ineligibility":s.refusal,"leased":s.leased,"path":path,
             "rtt_ms":rtt.map(|d|d.as_millis()),"rtt_us":rtt.map(|d|d.as_micros()),
-            "cache_hit_bytes":s.hits,"input_bytes_sent":s.input
+            "cache_hit_bytes":s.hits,"input_bytes_sent":s.input,"warm_offers":s.carried
         }],"jobs":[]})
     }
 
@@ -377,13 +451,20 @@ impl<R: Renderer> Worker<R> {
         }
         let mut previous = None;
         let mut warmed = false;
+        // Local to this connection: a disconnect, revoke or error returns
+        // from here and `serve` retires the renderer.
+        let mut warm: Option<Warm> = None;
         let mut pressure = tokio::time::interval(Duration::from_millis(250));
         loop {
             if (self.upgrading)() {
                 return Ok(());
             }
             let mut busy = self.renderer.busy();
-            if busy && warmed {
+            let stale = warm
+                .as_ref()
+                .is_some_and(|w| busy || w.since.elapsed() >= WARM_IDLE);
+            if (busy && warmed) || stale {
+                warm = None;
                 self.renderer.retire().await;
                 warmed = false;
             }
@@ -483,7 +564,25 @@ impl<R: Renderer> Worker<R> {
             if (self.upgrading)() {
                 return Ok(());
             }
+            let offered = Offered {
+                descriptor: manifest_sha256,
+                descriptor_len: manifest_len,
+                recipe: recipe_sha256,
+                logical: logical_bytes,
+            };
+            // Only an identical offer may meet the previous offer's lane.
+            // Any other offer retires it before staging or disk checks.
+            let carry = warm.take_if(|w| w.offered(&offered));
+            if warm.take().is_some() {
+                self.renderer.retire().await;
+                warmed = false;
+            }
+            let mut keep = None;
             if self.renderer.busy() {
+                if carry.is_some() {
+                    self.renderer.retire().await;
+                    warmed = false;
+                }
                 link.send(Message::Decline {
                     offer,
                     reason: Reason::LocalPriority,
@@ -494,14 +593,7 @@ impl<R: Renderer> Worker<R> {
                 self.status.lock().unwrap().state = "staging";
                 let work = timeout(
                     Duration::from_millis(expires_ms.into()),
-                    self.stage(
-                        link,
-                        scope,
-                        manifest_sha256,
-                        manifest_len,
-                        recipe_sha256,
-                        logical_bytes,
-                    ),
+                    self.stage(link, scope, offered, carry.as_ref()),
                 )
                 .await??;
                 if let Some(mut work) = work {
@@ -515,14 +607,36 @@ impl<R: Renderer> Worker<R> {
                         self.leases(link, &mut work).await
                     }
                     .await;
-                    self.renderer.retire().await;
+                    // Only a cleanly released offer whose every leased unit
+                    // committed can leave a warm lane, and only for a standard
+                    // sequence product the renderer agrees to carry.
+                    if matches!(result, Ok(true))
+                        && work.recipe.product == Product::Sequence
+                        && self.renderer.carries(work.recipe)
+                    {
+                        keep = Some(Warm {
+                            offer: offered,
+                            len: work.len,
+                            sha256: work.sha256,
+                            recipe: work.recipe,
+                            scene: work.scene.clone(),
+                            since: Instant::now(),
+                        });
+                    } else {
+                        self.renderer.retire().await;
+                    }
                     warmed = false;
                     result?;
                     self.cache.maintain().await?;
                 } else {
+                    if carry.is_some() {
+                        self.renderer.retire().await;
+                        warmed = false;
+                    }
                     expect_release(link, offer).await?;
                 }
             }
+            warm = keep;
             previous = None;
         }
     }
@@ -531,14 +645,23 @@ impl<R: Renderer> Worker<R> {
         &self,
         link: &mut Link,
         scope: Scope,
-        digest: Hash,
-        len: u64,
-        recipe: Hash,
-        logical: u64,
+        offered: Offered,
+        carry: Option<&Warm>,
     ) -> Result<Option<Work>> {
+        let Offered {
+            descriptor: digest,
+            descriptor_len: len,
+            recipe,
+            logical,
+        } = offered;
         let offer = scope.offer;
         self.status.lock().unwrap().refusal = None;
-        let Ok(free) = fs2::available_space(&self.spool) else {
+        // A carried offer stages no new bytes; only the quota still applies.
+        let free = match carry {
+            Some(_) => Ok(u64::MAX),
+            None => fs2::available_space(&self.spool),
+        };
+        let Ok(free) = free else {
             self.status.lock().unwrap().refusal = Some(json!({"reason":"cache_unavailable"}));
             link.send(Message::Decline {
                 offer,
@@ -583,6 +706,9 @@ impl<R: Renderer> Worker<R> {
                 && manifest.recipe.dimensions().is_some(),
             "incompatible manifest"
         );
+        if let Some(warm) = carry {
+            return self.carry(link, scope, manifest, warm, traffic).await;
+        }
         // The spool owns the complete scene. CAS retention can evict old leaves
         // while staging a bundle larger than the store, even during this offer.
         use sha2::{Digest, Sha256};
@@ -653,10 +779,52 @@ impl<R: Renderer> Worker<R> {
             scene: Arc::new(path),
             recipe: manifest.recipe,
             traffic,
+            len: manifest.len,
+            sha256: manifest.sha256,
         }))
     }
 
-    async fn leases(&self, link: &mut Link, work: &mut Work) -> Result<()> {
+    /// Reuses the previous offer's spool file, and so its warm lane, for an
+    /// identical verified descriptor. The kept bytes are re-hashed first.
+    async fn carry(
+        &self,
+        link: &mut Link,
+        scope: Scope,
+        manifest: Manifest,
+        warm: &Warm,
+        traffic: Traffic,
+    ) -> Result<Option<Work>> {
+        ensure!(warm.describes(&manifest), "warm scene mismatch");
+        let (len, sha256) = digest_file(&warm.scene).await?;
+        ensure!(
+            len == warm.len && sha256 == warm.sha256,
+            "warm scene changed on disk"
+        );
+        if self.renderer.busy() {
+            link.send(Message::Decline {
+                offer: scope.offer,
+                reason: Reason::LocalPriority,
+            })
+            .await?;
+            return Ok(None);
+        }
+        let mut status = self.status.lock().unwrap();
+        status.input += traffic.input;
+        status.hits += len;
+        status.carried += 1;
+        Ok(Some(Work {
+            scope,
+            scene: warm.scene.clone(),
+            recipe: manifest.recipe,
+            traffic,
+            len,
+            sha256,
+        }))
+    }
+
+    /// `Ok(true)` only when the home released the offer after every leased
+    /// unit committed. A yield, failure or upgrade drain is `Ok(false)`.
+    async fn leases(&self, link: &mut Link, work: &mut Work) -> Result<bool> {
         loop {
             let msg = link.recv().await?.1;
             let Message::Lease {
@@ -669,7 +837,7 @@ impl<R: Renderer> Worker<R> {
             } = msg
             else {
                 match msg {
-                    Message::Release { offer } if offer == work.scope.offer => return Ok(()),
+                    Message::Release { offer } if offer == work.scope.offer => return Ok(true),
                     Message::Cancel { run, attempt } if run == work.scope.run => {
                         stopped(link, attempt.unwrap_or(work.scope.offer)).await?;
                         bail!("cancelled")
@@ -692,7 +860,7 @@ impl<R: Renderer> Worker<R> {
             {
                 let mut s = self.status.lock().unwrap();
                 if (self.upgrading)() {
-                    return Ok(());
+                    return Ok(false);
                 }
                 s.state = "rendering";
                 s.leased = units.iter().map(|u| u.frame).collect();
@@ -706,7 +874,7 @@ impl<R: Renderer> Worker<R> {
                 let start = Instant::now();
                 let Some(png) = self.compute(link, work, attempt, unit).await? else {
                     expect_release(link, offer).await?;
-                    return Ok(());
+                    return Ok(false);
                 };
                 let ms = start.elapsed().as_millis() as u64;
                 self.return_image(link, work, attempt, unit, png, ms)
@@ -715,7 +883,7 @@ impl<R: Renderer> Worker<R> {
             // All units now have durable receipts, including the last one.
             self.status.lock().unwrap().leased.clear();
             if (self.upgrading)() {
-                return Ok(());
+                return Ok(false);
             }
         }
     }
@@ -894,6 +1062,80 @@ async fn expect_release(link: &mut Link, offer: Id) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_warm_scene_matches_only_its_exact_fresh_offer_and_bytes() {
+        let recipe = Recipe {
+            product: Product::Sequence,
+            device: crate::Device::Optix,
+            width: 64,
+            height: 32,
+            percentage: 100,
+            samples: 4,
+        };
+        let bytes = b"BLENDER sealed".to_vec();
+        let manifest = Manifest::from_bytes(&bytes, recipe).unwrap();
+        let path = tempfile::NamedTempFile::new().unwrap().into_temp_path();
+        std::fs::write(&path, &bytes).unwrap();
+        let offer = |descriptor, descriptor_len, recipe, logical| Offered {
+            descriptor,
+            descriptor_len,
+            recipe,
+            logical,
+        };
+        let warm = Warm {
+            offer: offer([1; 32], 9, manifest.recipe_hash(), manifest.len),
+            len: manifest.len,
+            sha256: manifest.sha256,
+            recipe,
+            scene: Arc::new(path),
+            since: Instant::now(),
+        };
+        let r = manifest.recipe_hash();
+        let len = manifest.len;
+        assert!(warm.offered(&offer([1; 32], 9, r, len)));
+        assert!(
+            !warm.offered(&offer([2; 32], 9, r, len)),
+            "another descriptor"
+        );
+        assert!(!warm.offered(&offer([1; 32], 10, r, len)));
+        assert!(
+            !warm.offered(&offer([1; 32], 9, [0; 32], len)),
+            "another recipe"
+        );
+        assert!(!warm.offered(&offer([1; 32], 9, r, len + 1)));
+        let expired = Warm {
+            since: Instant::now() - WARM_IDLE,
+            scene: warm.scene.clone(),
+            ..warm
+        };
+        assert!(
+            !expired.offered(&offer([1; 32], 9, r, len)),
+            "an expired lane"
+        );
+
+        assert!(expired.describes(&manifest));
+        let mut other = manifest.clone();
+        other.sha256[0] ^= 1;
+        assert!(!expired.describes(&other));
+        let mut tile = manifest.clone();
+        tile.recipe.product = Product::Tile;
+        assert!(!expired.describes(&tile), "split products never carry");
+        let mut samples = manifest.clone();
+        samples.recipe.samples += 1;
+        assert!(!expired.describes(&samples));
+
+        assert_eq!(
+            digest_file(&expired.scene).await.unwrap(),
+            (len, manifest.sha256)
+        );
+        std::fs::write(&*expired.scene, b"BLENDER tamper").unwrap();
+        assert_ne!(
+            digest_file(&expired.scene).await.unwrap(),
+            (len, manifest.sha256),
+            "kept bytes are re-hashed, not trusted"
+        );
+    }
 
     #[test]
     fn cold_runtime_can_exhaust_disk_even_when_scene_fits() {

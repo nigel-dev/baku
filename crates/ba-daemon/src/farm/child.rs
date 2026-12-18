@@ -9,8 +9,9 @@
 //! Every unit writes the same fixed output basename in a private job
 //! directory. Metal retains its factory probe process for more units of one
 //! offer. A Windows GPU child started with `--reply` keeps its first sealed
-//! unit's scene and recipe for more units of that offer, each in a fresh
-//! scratch directory; its factory probe stays single use. Any failed proof,
+//! unit's scene and recipe for more units of that offer (or of a later,
+//! byte-identical standard sequence offer on the same connection), each in
+//! a fresh scratch directory; its factory probe stays single use. Any failed proof,
 //! malformed task, unsupported scene,
 //! wrong backend or oversized frame is an error; the parent discards the
 //! scratch.
