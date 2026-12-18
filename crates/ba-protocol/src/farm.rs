@@ -152,11 +152,23 @@ pub enum Placement {
     /// the worker that took it fails. No shared-frame comparison runs: the
     /// caller accepted any trusted, compatible profile for this one unit.
     Remote,
+    /// An explicitly remote-only sequence (`render.sequence --farm remote`): one or more
+    /// whole frames, all on one paired worker the broker chooses when the run starts.
+    /// Home never renders or calibrates a unit, even to recover: a refusal, failed unit,
+    /// lost connection, revoked grant, expired wait or cancellation fails the run, and the
+    /// caller publishes nothing. No shared-frame comparison runs. Brokers that predate this
+    /// variant refuse the run before any upload.
+    Batch,
 }
 
 impl Placement {
     pub fn is_shared(&self) -> bool {
         *self == Self::Shared
+    }
+
+    /// No unit of this run may ever be leased to home.
+    pub fn remote_only(&self) -> bool {
+        *self == Self::Batch
     }
 }
 
@@ -175,7 +187,8 @@ pub struct RunSpec {
     pub placement: Placement,
 }
 
-/// Who rendered a [`Placement::Remote`] unit that a paired worker committed.
+/// Who rendered a [`Placement::Remote`] unit, or every unit of a [`Placement::Batch`] run,
+/// that a paired worker committed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RemoteReceipt {
@@ -208,7 +221,8 @@ pub enum Outcome {
     HomeOnly(serde_json::Value),
     /// A separately calibrated profile contributed pixels, possibly on the same backend.
     Mixed(Device),
-    /// A [`Placement::Remote`] run's unit was rendered and verified by a worker.
+    /// A [`Placement::Remote`] run's unit, or every unit of a [`Placement::Batch`] run, was
+    /// rendered and verified by a worker.
     Remote(RemoteReceipt),
 }
 
@@ -258,6 +272,27 @@ fn shared_placement_keeps_the_existing_run_encoding() {
     assert_eq!(remote["placement"], "remote");
     let parsed: RunSpec = serde_json::from_value(remote).unwrap();
     assert_eq!(parsed.placement, Placement::Remote);
+    spec.placement = Placement::Batch;
+    let batch = serde_json::to_value(&spec).unwrap();
+    assert_eq!(batch["placement"], "batch");
+    let parsed: RunSpec = serde_json::from_value(batch).unwrap();
+    assert!(parsed.placement.remote_only());
+    assert!(!Placement::Remote.remote_only() && !Placement::Shared.remote_only());
+}
+
+/// A broker built before [`Placement::Batch`] knows only the shared and remote variants: it
+/// must refuse a batch before accepting any scene bytes, never read it as a shared run.
+#[test]
+fn an_older_broker_refuses_a_batch_instead_of_sharing_it() {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "lowercase")]
+    #[allow(dead_code)]
+    enum OldPlacement {
+        Shared,
+        Remote,
+    }
+    let batch = serde_json::json!("batch");
+    assert!(serde_json::from_value::<OldPlacement>(batch).is_err());
 }
 
 #[test]

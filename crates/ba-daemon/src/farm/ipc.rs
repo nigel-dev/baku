@@ -100,6 +100,9 @@ enum Reply {
     /// rendered, so an actor that never asks for one never receives it.
     Remote(RemoteReceipt),
     SplitStarted,
+    /// Only for a [`Placement::Batch`] run, which no older actor sends: why the broker
+    /// stopped it, before the upload or after. Nothing was or will be rendered at home.
+    Failed(serde_json::Value),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -250,7 +253,23 @@ fn session(mut s: Stream, root: &Path, home: &Home, rt: &Handle) -> Result<()> {
         farm::generation(root, &spec.session)? == Some(generation),
         "stale generation"
     );
-    if !compatible(home, actor, spec.recipe.device) || !home.ready(generation, spec.recipe.device) {
+    let batch = spec.placement.remote_only();
+    if batch {
+        // Refuse with a reason before any scene byte moves.
+        let refusal = if !compatible(home, actor, spec.recipe.device) {
+            Some("abi_mismatch")
+        } else {
+            home.batch_worker(generation, spec.recipe.device).err()
+        };
+        if let Some(reason) = refusal {
+            return write(
+                &mut s,
+                &Reply::Failed(serde_json::json!({ "reason": reason })),
+            );
+        }
+    } else if !compatible(home, actor, spec.recipe.device)
+        || !home.ready(generation, spec.recipe.device)
+    {
         return write(&mut s, &Reply::Local);
     }
     let available = home.available_bytes()?;
@@ -264,6 +283,10 @@ fn session(mut s: Stream, root: &Path, home: &Home, rt: &Handle) -> Result<()> {
         );
     }
     let Some(upload) = home.reserve_upload() else {
+        if batch {
+            let refusal = serde_json::json!({ "reason": "broker_upgrading" });
+            return write(&mut s, &Reply::Failed(refusal));
+        }
         return write(&mut s, &Reply::Local);
     };
     write(&mut s, &Reply::Upload)?;
@@ -294,7 +317,12 @@ fn session(mut s: Stream, root: &Path, home: &Home, rt: &Handle) -> Result<()> {
         }
         owner.cancel(id);
     });
-    let result = drive(&mut run, &mut s, &rx, rt);
+    let result = drive(&mut run, &mut s, &rx, rt).inspect_err(|error| {
+        // Tell the actor why, rather than only closing the socket.
+        if batch && let Some(failure) = error.downcast_ref::<ba_farm::broker::Failure>() {
+            let _ = write(&mut s, &Reply::Failed(failure.0.clone()));
+        }
+    });
     drop(run);
     transport::interrupt(&input, Shutdown::Both);
     let _ = pump.join();
@@ -382,6 +410,26 @@ fn reply_deadline(remote: bool, scene_bytes: u64) -> Duration {
     } else {
         RENDER
     }
+}
+
+/// A remote-only batch the broker stopped. Cancellation stays a cancellation.
+fn batch_failed(detail: serde_json::Value) -> CommandError {
+    if jobs::is_cancelled() {
+        return CommandError::new(ErrorCode::JobCancelled, "Render cancelled");
+    }
+    let reason = detail["reason"].as_str().unwrap_or("worker_unavailable");
+    let progress = match (detail["verified"].as_u64(), detail["total"].as_u64()) {
+        (Some(done), Some(total)) => format!(" after {done} of {total} frames were verified"),
+        _ => String::new(),
+    };
+    CommandError::new(
+        ErrorCode::InvalidState,
+        format!(
+            "The remote batch stopped ({reason}){progress}; nothing was rendered or published here"
+        ),
+    )
+    .with_hint(ba_commands::render_plan::remote_hint(reason))
+    .with_details(detail)
 }
 
 pub(super) struct Client {
@@ -482,7 +530,8 @@ impl FarmClient for Client {
             spec.job = None;
         }
         let total = spec.frames.len() as i32;
-        let remote = spec.placement == Placement::Remote;
+        let batch = spec.placement == Placement::Batch;
+        let remote = spec.placement == Placement::Remote || batch;
         let split = matches!(spec.recipe.product, ba_farm::Product::Split { .. });
         let open = Open::Start {
             actor: Some(actor),
@@ -494,7 +543,12 @@ impl FarmClient for Client {
         let first = match broker_wait(|| read::<Reply>(&mut socket)) {
             Ok(reply) => reply,
             // Nothing was uploaded. A broker that predates remote placement
-            // refuses the unknown field by closing, so render here instead.
+            // refuses the unknown field by closing, so render here instead. A
+            // batch never renders here: its caller reports the refusal (an older
+            // broker, or a session grant that changed since the preflight).
+            Err(_) if batch && !jobs::is_cancelled() => {
+                return Ok(Outcome::Local("broker_refused"));
+            }
             Err(_) if remote && !jobs::is_cancelled() => {
                 return Ok(Outcome::Local("broker_unavailable"));
             }
@@ -503,6 +557,7 @@ impl FarmClient for Client {
         match first {
             Reply::Upload => (),
             Reply::Local => return Ok(Outcome::Local("no_compatible_worker")),
+            Reply::Failed(detail) if batch => return Err(batch_failed(detail)),
             Reply::DiskFull {
                 required,
                 available,
@@ -593,6 +648,7 @@ impl FarmClient for Client {
                     Reply::Remote(receipt) if remote && delivered == total as u32 => {
                         return Ok(Outcome::Remote(receipt));
                     }
+                    Reply::Failed(detail) if batch => return Err(batch_failed(detail)),
                     _ => return Err(failed("invalid local receipt")),
                 }
             }
@@ -721,4 +777,95 @@ fn cancel_interrupts_even_the_longest_remote_wait() {
     transport::interrupt(&interrupt, Shutdown::Both);
     assert!(reader.join().unwrap());
     assert!(started.elapsed() < Duration::from_secs(5));
+}
+
+/// A batch is refused with its reason before any scene byte is accepted; a shared run with
+/// no worker keeps its old `Local` reply.
+#[test]
+fn a_batch_without_a_usable_worker_is_refused_before_upload() {
+    use ba_farm::{
+        Device, Product, Recipe,
+        broker::Cohort,
+        trust::{Role, Trust},
+    };
+    use ba_protocol::farm::Calibration;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("root");
+    fs::create_dir_all(&root).unwrap();
+    let generation = farm::grant(&root, "film").unwrap();
+    let actor = Actor {
+        abi: [1; 32],
+        profile: [2; 32],
+    };
+    let home = Home::new(
+        Trust::open(&dir.path().join("trust"), Role::Home).unwrap(),
+        dir.path().join("runs"),
+        vec![Cohort {
+            abi: actor.abi,
+            profile: actor.profile,
+            device: Device::Cpu,
+        }],
+    )
+    .unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let spec = |placement| RunSpec {
+        calibration: Calibration::Off,
+        session: "film".into(),
+        job: None,
+        recipe: Recipe {
+            product: Product::Sequence,
+            device: Device::Cpu,
+            width: 64,
+            height: 64,
+            percentage: 100,
+            samples: 1,
+        },
+        frames: vec![1, 2, 3],
+        chunk_size: 64,
+        placement,
+    };
+    for (placement, actor, expected) in [
+        (Placement::Batch, Some(actor), Some("worker_offline")),
+        (Placement::Batch, None, Some("abi_mismatch")),
+        (Placement::Shared, Some(actor), None),
+    ] {
+        let (broker, mut client) = transport::pair().unwrap();
+        let open = Open::Start {
+            actor,
+            spec: spec(placement),
+            generation,
+            bytes: 4096,
+        };
+        write(&mut client, &open).unwrap();
+        session(broker, &root, &home, rt.handle()).unwrap();
+        match (read::<Reply>(&mut client).unwrap(), expected) {
+            (Reply::Failed(detail), Some(reason)) => assert_eq!(detail["reason"], reason),
+            (Reply::Local, None) => {}
+            _ => panic!("unexpected reply for {placement:?}"),
+        }
+        // The broker closed without asking for the scene.
+        assert!(read::<Reply>(&mut client).is_err());
+    }
+    assert!(home.snapshot()["jobs"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn a_stopped_batch_names_its_reason_progress_and_fix() {
+    let error = batch_failed(serde_json::json!({
+        "reason": "worker_offline", "worker": "ab", "verified": 3, "total": 70
+    }));
+    assert_eq!(error.code, ErrorCode::InvalidState);
+    assert!(
+        error.message.contains("worker_offline"),
+        "{}",
+        error.message
+    );
+    assert!(error.message.contains("3 of 70"), "{}", error.message);
+    assert!(
+        error
+            .message
+            .contains("nothing was rendered or published here")
+    );
+    assert!(error.fix_hint.unwrap().contains("ba worker join"));
+    assert_eq!(error.details.unwrap()["worker"], "ab");
 }

@@ -5721,6 +5721,34 @@ fn render_sequence(
         1,
         10000,
     )? as usize;
+    // shared (default): the ordinary schedule, home included. remote: every frame on one
+    // paired worker, nothing rendered here, a clear error instead of any local fallback.
+    let remote = match get_str(params, "farm")?.unwrap_or("shared") {
+        "shared" => false,
+        "remote" => true,
+        other => {
+            return Err(invalid(
+                format!("Unknown sequence farm placement '{other}'"),
+                "Choose shared (the default) or remote.",
+            ));
+        }
+    };
+    if remote && get_str(params, "farm_calibration")?.is_some_and(|c| c != "off") {
+        return Err(invalid(
+            "--farm remote makes no shared-frame comparison, so it cannot apply farm_calibration",
+            "Omit farm_calibration (or pass off) with --farm remote; use the default shared \
+             placement to calibrate a mixed profile against a home frame.",
+        ));
+    }
+    #[cfg(not(feature = "farm"))]
+    if remote {
+        return Err(CommandError::new(
+            ErrorCode::InvalidState,
+            "--farm remote needs a render farm, which this build does not include",
+        )
+        .with_hint("Use a standard build of ba, or omit --farm remote.")
+        .with_details(json!({"reason": "farm_unavailable"})));
+    }
     let mut warnings: Vec<String> = Vec::new();
 
     let width = get_i32(params, "width")?.unwrap_or(0);
@@ -5792,8 +5820,13 @@ fn render_sequence(
         resolution,
         effective_samples,
         audio.as_deref(),
+        remote,
         &mut farm_report,
     )?;
+    #[cfg(feature = "farm")]
+    if remote && farm.is_none() {
+        return Err(farm::remote_refusal("worker_unavailable"));
+    }
     #[cfg(feature = "farm")]
     let local_fluids = if farm.is_none() {
         crate::render_export::fluids::Local::discover(eng).map_err(|e| {
@@ -5816,12 +5849,15 @@ fn render_sequence(
     let sealed = farm.as_ref().map(|f| f.scene.blend());
     #[cfg(not(feature = "farm"))]
     let sealed = None;
-    let store = if external {
+    // A remote batch neither reads nor fills the frame store: its frames come from another
+    // machine's profile and must never mix with, or stand in for, this machine's frames.
+    let store = if external || remote {
         None
     } else {
         ba_frames::Store::from_env()
     };
     let mut cache_off = match (&store, size) {
+        _ if remote => Some("farm_remote".to_owned()),
         _ if external => Some("external_fluid".to_owned()),
         (None, _) => Some("frame_store_disabled".to_owned()),
         (_, None) => Some("cropped_border".to_owned()),
@@ -5859,7 +5895,11 @@ fn render_sequence(
         #[cfg(feature = "farm")]
         if let Some(farm) = &mut farm {
             if let Some(missing) = pending.take() {
-                farm.dispatch(eng, missing, chunk_size, calibration, &mut farm_report)?;
+                if remote {
+                    farm.dispatch_remote(eng, missing, chunk_size)?;
+                } else {
+                    farm.dispatch(eng, missing, chunk_size, calibration, &mut farm_report)?;
+                }
             }
             if let Some(intervals) = farm.supply(run, stage)? {
                 chunks.push(json!({
@@ -5872,6 +5912,14 @@ fn render_sequence(
                 total_frames += run.len() as i32;
                 return Ok(farm.provenance);
             }
+        }
+        // A missing batch must not fall through to the local chunk renderer.
+        if remote {
+            return Err(CommandError::new(
+                ErrorCode::InternalError,
+                "Remote sequence has no verified frames to publish",
+            )
+            .into());
         }
         #[cfg(feature = "farm")]
         let bound = match (&farm, &local_fluids) {
@@ -6052,10 +6100,22 @@ fn render_sequence(
     };
 
     #[cfg(feature = "farm")]
+    let mut farm_result = None;
+    #[cfg(feature = "farm")]
     let device = match farm {
         Some(f) => {
             f.publish(&frames, &out_dir, video_path.as_str())?;
-            if f.mixed { "MIXED".to_owned() } else { device }
+            if let Some(receipt) = &f.remote {
+                // The worker's backend, never this machine's: nothing rendered here.
+                let (report, warning) = farm::sequence_report(receipt, &device, frames.len());
+                farm_result = Some(report);
+                warnings.extend(warning);
+                receipt.device.backend().to_owned()
+            } else if f.mixed {
+                "MIXED".to_owned()
+            } else {
+                device
+            }
         }
         None => device,
     };
@@ -6088,6 +6148,10 @@ fn render_sequence(
     #[cfg(feature = "farm")]
     if let Some(reason) = farm_report.ineligibility {
         result["farm_ineligibility"] = reason;
+    }
+    #[cfg(feature = "farm")]
+    if let Some(farm) = farm_result {
+        result["farm"] = farm;
     }
     Ok(result)
 }

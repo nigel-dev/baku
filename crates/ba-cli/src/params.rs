@@ -1151,6 +1151,25 @@ mod tests {
     }
 
     #[test]
+    fn render_sequence_farm_remote_is_an_opt_in_placement() {
+        let spec = ba_spec::SpecRegistry::find_command("render.sequence").unwrap();
+        for mode in ["shared", "remote"] {
+            let p = coerce_params(&spec, &tokens(&["--out_dir", "test", "--farm", mode])).unwrap();
+            assert_eq!(p["farm"], mode);
+        }
+        for refused in ["local", "split", "auto", "REMOTE"] {
+            assert!(
+                coerce_params(&spec, &tokens(&["--out_dir", "test", "--farm", refused])).is_err(),
+                "{refused}"
+            );
+        }
+        assert!(
+            coerce_params(&spec, &tokens(&["--out_dir", "test"])).unwrap()["farm"].is_null(),
+            "shared stays the default without a value on the wire"
+        );
+    }
+
+    #[test]
     fn render_frame_farm_is_an_opt_in_placement() {
         let spec = ba_spec::SpecRegistry::find_command("render.frame").unwrap();
         for mode in ["local", "remote", "split", "auto"] {

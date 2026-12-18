@@ -691,7 +691,8 @@ pub fn specs() -> Vec<CommandSpec> {
                     "audio": {"type": "string", "minLength": 1, "description": "Audio file (WAV, FLAC, MP3, AAC, ...) muxed into the video as AAC, padded with silence or cut at the last frame: exactly as long as the video, to the sample, both from time 0; no limiter or loudness normalisation. Needs encode_mp4."},
                     "device": device_schema(),
                     "bloom": bloom_schema(),
-                    "farm_calibration": {"type":"string","enum":["default","strict","off"],"default":"default","description":"--farm-calibration default: mean error <= 2 and p99.99 <= 32 per 8-bit channel. strict uses max <= 32 instead. off skips the shared-frame check for trusted fleets."},
+                    "farm_calibration": {"type":"string","enum":["default","strict","off"],"default":"default","description":"--farm-calibration default: mean error <= 2 and p99.99 <= 32 per 8-bit channel. strict uses max <= 32 instead. off skips the shared-frame check for trusted fleets. With farm remote only off (or omitted) is accepted."},
+                    "farm": {"type":"string","enum":["shared","remote"],"default":"shared","description":"shared: the ordinary schedule (home renders the first frame and shares the rest with paired workers when the farm is on). remote: seal the scene once and render every frame, including a single frame, on one paired worker the broker chooses at start, in leases of up to min(chunk_size, 64) frames on one prepared offer; this machine renders nothing, even to recover, and no frame is compared (no calibration). The worker must be granted this session and admitted by the farm's release and mixed-profile policy; a busy worker gets the staging wait (>= 120 s) to take its first lease and again after a yield. Unavailability, a refused or failed frame, a lost connection, revocation, an outdated broker, cancellation or an unsupported scene (not Cycles, non 8-bit RGB/RGBA PNG, border, multiview, unsealable inputs) fail the call with details.reason and publish nothing. Frame reuse is off. Result device and farm name the worker's backend; a differing profile adds a warning."},
                     "strict_warnings": strict_warnings_schema(),
                     "encode_mp4": {
                         "title": "MP4 file path (not a bool)",
@@ -751,7 +752,23 @@ pub fn specs() -> Vec<CommandSpec> {
                     "engine": {"type": "string"},
                     "samples": {"type": ["integer", "null"], "description": "Samples per frame (override, else the scene's); null for Workbench."},
                     "resolution": {"type": "array", "items": {"type": "integer"}, "minItems": 3, "maxItems": 3, "description": "[width, height, percentage] the frames rendered at (overrides, else the scene's)."},
-                    "device": {"type": "string", "description": "Cycles compute backend (CPU, CUDA, OPTIX, ...), or GPU for EEVEE and Workbench."},
+                    "device": {"type": "string", "description": "Cycles compute backend (CPU, CUDA, OPTIX, ...), or GPU for EEVEE and Workbench; MIXED when a shared farm run calibrated another backend; with farm remote, the worker's backend."},
+                    "farm": {
+                        "type": "object",
+                        "description": "farm remote only: the worker that rendered every frame.",
+                        "properties": {
+                            "requested": {"type": "string", "enum": ["remote"]},
+                            "rendered_on": {"type": "string", "enum": ["worker"]},
+                            "worker": {"type": "string", "description": "The worker's public endpoint id."},
+                            "device": {"type": "string", "description": "Cycles backend the worker rendered with."},
+                            "profile": {"type": "string", "enum": ["exact", "mixed"], "description": "Whether the worker's certified render profile equals this machine's; mixed adds a warning."},
+                            "pixel_comparison": {"type": "boolean", "description": "Always false: no frame was compared with this machine."},
+                            "frames": {"type": "integer", "minimum": 1, "description": "Frames the worker rendered and home verified."},
+                            "home_frames": {"type": "integer", "enum": [0], "description": "Frames rendered here: always 0."}
+                        },
+                        "required": ["requested", "rendered_on", "worker", "device", "profile", "pixel_comparison", "frames", "home_frames"],
+                        "additionalProperties": false
+                    },
                     "warnings": render_warnings_schema(),
                     "degraded_warnings": degraded_warnings_schema(true),
                     "blank_frames": {"type": "array", "items": {"type": "integer"}, "description": "Frames whose image has no variance (nothing rendered, or a flat frame): the ones worth looking at. Absent when none are."},

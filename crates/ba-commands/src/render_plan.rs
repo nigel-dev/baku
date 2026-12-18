@@ -152,9 +152,56 @@ pub fn skip_warning(reason: &str) -> String {
     format!("Rendered locally: {why}. `ba status` shows the farm's workers and why they yielded.")
 }
 
+/// What to do when an explicitly remote-only render (`render.sequence --farm remote`) could
+/// not run on a worker. Nothing renders locally in that mode, so each reason names its fix.
+pub fn remote_hint(reason: &str) -> &'static str {
+    match reason {
+        "farm_disabled" => {
+            "Turn the farm on for this session (config farm), or omit --farm remote."
+        }
+        "session_not_granted" => {
+            "Grant this session to the worker with `ba --session <name> worker host <worker-id>`."
+        }
+        "broker_offline" | "broker_unavailable" | "stale_broker" | "broker_upgrading" => {
+            "Check `ba status`: the home farm broker must be running and current, then retry."
+        }
+        "broker_refused" => {
+            "The broker closed before accepting the batch: restart it if it predates remote \
+             batches (`ba status` shows a stale build), and check the session grant."
+        }
+        "abi_mismatch" => "Restart the farm broker so it matches this build, then retry.",
+        "worker_offline" => {
+            "Start the paired worker (`ba worker join`) and wait for `idle` in `ba status`."
+        }
+        "worker_busy" | "local_priority" | "remote_timeout" => {
+            "The worker is busy or yielded to local work. Wait for `idle` in `ba status` and retry."
+        }
+        "no_compatible_worker" => {
+            "No paired worker matches this build and Cycles device class. Update both machines, \
+             or enable the mixed-profile policy for different GPU backends."
+        }
+        "no_sandbox" | "cache_full" | "worker_quota" | "insufficient_disk" => {
+            "The worker cannot contain or stage this scene. See `ba status` farm.workers[].reason."
+        }
+        "worker_revoked" => "The worker was revoked; pair it again before retrying.",
+        "worker_render_failed" | "invalid_result" | "attempt_limit" | "worker_timeout" => {
+            "The worker failed a frame. Check the worker's log, then retry; nothing was published."
+        }
+        "session_closed" => "The session closed during the render; reopen it and retry.",
+        _ => "Fix the scene or settings named by the reason, or render without --farm remote.",
+    }
+}
+
 /// Actionable warning for a scene that cannot be sealed exactly for a worker.
 pub fn export_warning(reason: &str) -> String {
-    let next = match reason {
+    let next =
+        export_hint(reason).unwrap_or("Check scene.validate and the farm eligibility rules.");
+    format!("Rendered locally: scene export refused ({reason}). {next}")
+}
+
+/// The fix for a scene the exporter refused to seal, or None for another reason.
+pub fn export_hint(reason: &str) -> Option<&'static str> {
+    Some(match reason {
         "asset_outside_root" | "missing_data" => "Resolve missing assets and pack external inputs.",
         "simulation" | "cache" => {
             "Convert simulations to self-contained geometry or render locally."
@@ -168,7 +215,11 @@ pub fn export_warning(reason: &str) -> String {
         "exact_save_failed" | "export_open_failed" | "export_map_failed" => {
             "Check the session scratch directory and free space."
         }
-        _ => "Check scene.validate and the farm eligibility rules.",
-    };
-    format!("Rendered locally: scene export refused ({reason}). {next}")
+        "media" | "vse" | "library_override" | "compositor_output" | "external_osl"
+        | "live_result" | "process_state" | "render_running" | "empty_export" | "scene_changed"
+        | "unverified_digest" | "engine" | "local_only" => {
+            "Check scene.validate and the farm eligibility rules."
+        }
+        _ => return None,
+    })
 }

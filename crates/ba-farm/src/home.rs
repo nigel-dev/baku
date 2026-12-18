@@ -524,8 +524,10 @@ impl Home {
             if let Some(p) = s.peers.get_mut(&o.peer) {
                 p.leased.clear();
             }
-            // A new offer gives another waiting run an opportunity.
-            if s.order.len() > 1 {
+            // A new offer gives another waiting run an opportunity. A batch keeps
+            // its one worker, and that worker's prepared lane, until it finishes.
+            let batch = s.runs.get(&run).is_some_and(|r| r.remote_only());
+            if s.order.len() > 1 && !batch {
                 return Ok(());
             }
         }
@@ -537,7 +539,13 @@ impl Home {
             return Ok(None);
         }
         self.authorize(&s, o)?;
-        let lanes = s.peers.len() + 1;
+        let r = s.runs.get(&o.scope.run).context("run closed")?;
+        // A batch has exactly one lane: its bound worker, and no home.
+        let lanes = if r.remote_only() {
+            1
+        } else {
+            s.peers.len() + 1
+        };
         let r = s.runs.get_mut(&o.scope.run).context("run closed")?;
         let lease = r.pull(
             o.owner,
@@ -573,11 +581,22 @@ impl Home {
             Reason::LocalOnly => "local_only",
         };
         if let Some(r) = s.runs.get_mut(&o.scope.run) {
-            r.refusal.get_or_insert_with(
-                || serde_json::json!({"reason":code,"worker":o.peer.to_string()}),
-            );
+            let detail = serde_json::json!({"reason":code,"worker":o.peer.to_string()});
+            let declined = !matches!(reason, Reason::LocalPriority);
+            // A batch fails on the decline itself: name it, not an earlier yield.
+            // A quota detail recorded just before stays.
+            if r.remote_only()
+                && declined
+                && r.refusal
+                    .as_ref()
+                    .is_none_or(|v| v["reason"] == "local_priority")
+            {
+                r.refusal = Some(detail);
+            } else {
+                r.refusal.get_or_insert(detail);
+            }
             r.release(o.owner);
-            if !matches!(reason, Reason::LocalPriority) {
+            if declined {
                 r.declined.insert(o.owner.peer);
             }
         }
@@ -820,9 +839,26 @@ impl Home {
             Duration::from_secs(600),
         )
         .await?;
-        let digest = self
+        let digest = match self
             .commit(run, o.owner, attempt, unit, image, timing_ms)
-            .await?;
+            .await
+        {
+            Ok(digest) => digest,
+            Err(error) => {
+                // A batch fails when this conversation ends; say that its result was refused.
+                if let Some(r) = self.lock().runs.get_mut(&run).filter(|r| {
+                    r.remote_only()
+                        && r.refusal
+                            .as_ref()
+                            .is_none_or(|v| v["reason"] == "local_priority")
+                }) {
+                    r.refusal = Some(
+                        serde_json::json!({"reason":"invalid_result","worker":o.peer.to_string()}),
+                    );
+                }
+                return Err(error);
+            }
+        };
         if let Some(r) = self.lock().runs.get_mut(&run) {
             r.output += traffic.output - before;
         }

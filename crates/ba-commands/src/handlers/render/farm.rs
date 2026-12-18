@@ -325,6 +325,8 @@ pub(crate) struct FarmLane<'a> {
     /// Whether this actor's lane rendered at least one unit here (the home GPU is only "warm"
     /// if it did).
     rendered_here: bool,
+    /// A remote-only batch: this lane must never render, even if asked.
+    remote_only: bool,
 }
 
 impl<'a> FarmLane<'a> {
@@ -362,6 +364,7 @@ impl<'a> FarmLane<'a> {
             staged: vec![false; count],
             committed: 0,
             rendered_here: false,
+            remote_only: false,
         })
     }
 
@@ -460,6 +463,17 @@ impl RenderLane for FarmLane<'_> {
     /// private staging directory, so a stale file can never count as this unit's output.
     fn render(&mut self, unit: Unit) -> Result<Vec<u8>, CommandError> {
         let ordinal = self.index(&unit)?;
+        if self.remote_only {
+            return Err(CommandError::new(
+                ErrorCode::InternalError,
+                format!(
+                    "The farm asked this machine to render frame {} of a remote-only batch",
+                    unit.frame
+                ),
+            )
+            .with_hint("This is a farm protocol mismatch; update ba on both machines.")
+            .with_details(json!({"reason": "home_render_refused"})));
+        }
         if jobs::is_cancelled() {
             return Err(cancelled_render());
         }
@@ -592,6 +606,8 @@ pub(super) struct SequenceFarm {
     pub mixed: bool,
     pub provenance: ba_frames::Provenance,
     pub rendered_here: bool,
+    /// `--farm remote`: the worker that rendered every frame of the batch.
+    pub remote: Option<RemoteReceipt>,
 }
 
 struct Batch {
@@ -728,6 +744,63 @@ impl SequenceFarm {
         Ok(())
     }
 
+    /// `--farm remote`: every missing frame on one paired worker ([`Placement::Batch`]),
+    /// a single sealed scene and no calibration. This lane never renders: any refusal,
+    /// loss, failed unit or cancellation is an error and nothing is staged for publication.
+    pub fn dispatch_remote(
+        &mut self,
+        eng: &BlenderEngine,
+        missing: Vec<i32>,
+        chunk_size: usize,
+    ) -> Result<(), CommandError> {
+        self.batch = None;
+        self.remote = None;
+        let stage = TempDir(unique_path(self.directory(), "pending"));
+        let mut lane = FarmLane::new(eng, self.recipe, missing, stage.path().to_owned())?;
+        lane.remote_only = true;
+        let spec = RunSpec {
+            calibration: Calibration::Off,
+            session: self.session.clone(),
+            job: jobs::current_job_id(),
+            recipe: self.recipe,
+            frames: lane.frames.clone(),
+            chunk_size: chunk_size.clamp(1, u32::MAX as usize) as u32,
+            placement: Placement::Batch,
+        };
+        let receipt = match render_plan::run(&spec, &self.scene.bytes, &mut lane)? {
+            Outcome::Remote(receipt) => receipt,
+            Outcome::Local(reason) => return Err(remote_refusal(reason)),
+            Outcome::Complete | Outcome::HomeOnly(_) | Outcome::Mixed(_) => {
+                return Err(CommandError::new(
+                    ErrorCode::InternalError,
+                    "The farm finished a remote batch without a worker receipt",
+                )
+                .with_hint("This is a farm protocol mismatch; update ba on both machines."));
+            }
+        };
+        if lane.rendered_here {
+            return Err(CommandError::new(
+                ErrorCode::InternalError,
+                "A remote batch rendered a frame on this machine",
+            )
+            .with_hint("This is a farm protocol mismatch; nothing was published."));
+        }
+        lane.verify_all()?;
+        if jobs::is_cancelled() {
+            return Err(cancelled_render());
+        }
+        if !receipt.exact {
+            self.provenance = ba_frames::Provenance::Mixed;
+        }
+        self.remote = Some(receipt);
+        self.batch = Some(Batch {
+            stage,
+            frames: lane.frames,
+            elapsed_ms: lane.elapsed_ms,
+        });
+        Ok(())
+    }
+
     /// Transfer only the requested run into ba_frames' fresh stage. It
     /// can be on a different filesystem from the actor's scratch.
     pub fn supply(&self, run: &[i32], stage: &Path) -> anyhow::Result<Option<Vec<f64>>> {
@@ -756,15 +829,28 @@ pub(super) fn prepare_sequence(
     [width, height, percentage]: [i32; 3],
     samples: Option<i32>,
     audio: Option<&Path>,
+    remote: bool,
     report: &mut Report,
 ) -> Result<Option<SequenceFarm>, CommandError> {
     let session = &ctx.state.session_id;
-    if !ctx.config.farm || !report.ready(session) {
+    if remote {
+        // Never local: refuse up front, but let the broker judge a worker the 1 Hz
+        // snapshot still shows busy (it may be finishing a still or warming).
+        if !ctx.config.farm {
+            return Err(remote_refusal("farm_disabled"));
+        }
+        match render_plan::with_client(|c| c.ineligible(session))
+            .unwrap_or(Some("broker_unavailable"))
+        {
+            None | Some("worker_busy") => {}
+            Some(reason) => return Err(remote_refusal(reason)),
+        }
+    } else if !ctx.config.farm || !report.ready(session) {
         return Ok(None);
     }
     let eng = ctx.engine;
     let recipe = (|| {
-        if frames.len() < 2 {
+        if frames.len() < 2 && !remote {
             return Err("single_frame");
         }
         if rna_str(eng, "scene.render.engine").as_deref() != Some("CYCLES") {
@@ -788,13 +874,15 @@ pub(super) fn prepare_sequence(
         )
         .ok_or("settings")?;
         let [w, h] = recipe.dimensions().ok_or("settings")?;
-        if u64::from(w) * u64::from(h) < MIN_FARM_UNIT_PIXELS {
+        // An explicit remote batch was asked for even when transfer may dominate.
+        if !remote && u64::from(w) * u64::from(h) < MIN_FARM_UNIT_PIXELS {
             return Err("small");
         }
         Ok(recipe)
     })();
     let recipe = match recipe {
         Ok(recipe) => recipe,
+        Err(reason) if remote => return Err(remote_refusal(reason)),
         Err(reason) => {
             stay_local(session, reason, report);
             return Ok(None);
@@ -806,7 +894,9 @@ pub(super) fn prepare_sequence(
         .extend(crate::render_export::metal_texture_warnings());
     let scene = match Bundle::capture(eng, &ctx.state.scratch_dir, frames, true) {
         Ok(Some(bytes)) => bytes,
+        Ok(None) if remote => return Err(remote_refusal("empty_export")),
         Ok(None) => return Ok(None),
+        Err(reason) if remote => return Err(remote_refusal(reason)),
         Err(reason) => {
             render_plan::local_only(session, reason);
             report.local(reason, render_plan::export_warning(reason));
@@ -843,7 +933,56 @@ pub(super) fn prepare_sequence(
         mixed: false,
         provenance: ba_frames::Provenance::Exact,
         rendered_here: false,
+        remote: None,
     }))
+}
+
+/// Why `render.sequence --farm remote` cannot run, as an error: that mode never falls back
+/// to rendering here. `details.reason` is the same code `farm_ineligibility` would carry.
+pub(super) fn remote_refusal(reason: &'static str) -> CommandError {
+    let scene = match reason {
+        "not_cycles" => Some("Set the scene's render engine to CYCLES."),
+        "png_settings" => Some("Set the scene's output to 8-bit RGB or RGBA PNG."),
+        "multiview" => Some("Turn multiview off; render one view at a time."),
+        "border" => Some("Turn the render border off."),
+        "unknown_device" => Some("Use CPU or a supported Cycles GPU backend."),
+        "settings" => Some("Use a size, percentage and sample count inside Blender's range."),
+        "edit_buffers" => Some("Switch the edited object back to Object mode."),
+        _ => None,
+    };
+    let hint = scene
+        .or_else(|| render_plan::export_hint(reason))
+        .unwrap_or_else(|| render_plan::remote_hint(reason));
+    CommandError::new(
+        ErrorCode::InvalidState,
+        format!(
+            "--farm remote could not send this sequence to a worker ({reason}); nothing was \
+             rendered or published here"
+        ),
+    )
+    .with_hint(hint)
+    .with_details(json!({ "reason": reason }))
+}
+
+/// The result's `farm` object for a `--farm remote` sequence, and a warning when the
+/// worker's certified profile is not this machine's (no frame was compared).
+pub(super) fn sequence_report(
+    remote: &RemoteReceipt,
+    home: &str,
+    frames: usize,
+) -> (Value, Option<String>) {
+    let (mut report, _) = still_report(remote, home);
+    report["frames"] = frames.into();
+    report["home_frames"] = 0.into();
+    let warning = (!remote.exact).then(|| {
+        format!(
+            "Rendered remotely on {} with a Cycles profile that differs from this machine's {}: \
+             no pixel comparison was made, so frames can differ from a local render.",
+            remote.device.backend(),
+            home
+        )
+    });
+    (report, warning)
 }
 
 // --------------------------------------------------------------------------- //
@@ -1319,8 +1458,16 @@ fn unsupported_png_settings_stay_local_before_export() {
                 .rna_set_str("scene.render.image_settings.color_mode", mode)
                 .unwrap();
             let mut report = Report::default();
-            let plan = prepare_sequence(ctx, &[1, 2], [256, 256, 100], Some(1), None, &mut report)
-                .unwrap();
+            let plan = prepare_sequence(
+                ctx,
+                &[1, 2],
+                [256, 256, 100],
+                Some(1),
+                None,
+                false,
+                &mut report,
+            )
+            .unwrap();
             assert!(plan.is_none());
             assert_eq!(report.ineligibility.unwrap()["reason"], "png_settings");
         }
@@ -1342,8 +1489,16 @@ fn farm_plan_names_oversized_texture_before_worker_dispatch() {
                 .unwrap();
         }
         let mut report = Report::default();
-        let _plan =
-            prepare_sequence(ctx, &[1, 2], [256, 256, 100], Some(1), None, &mut report).unwrap();
+        let _plan = prepare_sequence(
+            ctx,
+            &[1, 2],
+            [256, 256, 100],
+            Some(1),
+            None,
+            false,
+            &mut report,
+        )
+        .unwrap();
         assert!(report.warnings.iter().any(|warning|warning.contains("Earth (24000x2) exceeds Metal 16384 px texture limit; resize to <=16384 px for Mac GPU workers")), "{:?}",report.warnings);
     });
 }
@@ -1436,38 +1591,7 @@ fn remote_still_in(
         }
     }
     blender_sys::shared_engine(move |engine| {
-        engine.file_reset(64, 64, 1, 24).unwrap();
-        engine
-            .rna_set_str("scene.render.engine", scene_engine)
-            .unwrap();
-        engine.rna_set_str("scene.cycles.device", "CPU").unwrap();
-        engine
-            .rna_set_str("scene.render.image_settings.file_format", "PNG")
-            .unwrap();
-        engine
-            .rna_set_str("scene.render.image_settings.color_depth", "8")
-            .unwrap();
-        {
-            use crate::handlers::asset::{
-                Handles,
-                rna::{Arg, R},
-            };
-            let _scope = Handles::acquire().unwrap();
-            let main = R::data().unwrap();
-            let name = Arg::Str("Shot");
-            let data = main.ptr("cameras").unwrap().make("new", &[name]).unwrap();
-            let camera = main
-                .ptr("objects")
-                .unwrap()
-                .make("new", &[name, Arg::Ptr(data)])
-                .unwrap();
-            R::context()
-                .and_then(|c| c.ptr("scene")?.ptr("collection")?.ptr("objects"))
-                .unwrap()
-                .exec("link", &[Arg::Ptr(camera)])
-                .unwrap();
-        }
-        super::set_camera_pointer(engine, "scene.camera", Some("Shot")).unwrap();
+        farm_test_scene(engine, scene_engine);
         let calls = Rc::new(Cell::new(0));
         let dir = tempfile::tempdir().unwrap();
         let mut state = crate::SessionState::new("farm-still");
@@ -1501,6 +1625,43 @@ fn remote_still_in(
         }
         (result, calls.get(), pixel)
     })
+}
+
+/// A 64x64 CPU Cycles (or `scene_engine`) scene with 8-bit PNG output and a scene camera.
+#[cfg(test)]
+fn farm_test_scene(engine: &BlenderEngine, scene_engine: &str) {
+    engine.file_reset(64, 64, 1, 24).unwrap();
+    engine
+        .rna_set_str("scene.render.engine", scene_engine)
+        .unwrap();
+    engine.rna_set_str("scene.cycles.device", "CPU").unwrap();
+    engine
+        .rna_set_str("scene.render.image_settings.file_format", "PNG")
+        .unwrap();
+    engine
+        .rna_set_str("scene.render.image_settings.color_depth", "8")
+        .unwrap();
+    {
+        use crate::handlers::asset::{
+            Handles,
+            rna::{Arg, R},
+        };
+        let _scope = Handles::acquire().unwrap();
+        let main = R::data().unwrap();
+        let name = Arg::Str("Shot");
+        let data = main.ptr("cameras").unwrap().make("new", &[name]).unwrap();
+        let camera = main
+            .ptr("objects")
+            .unwrap()
+            .make("new", &[name, Arg::Ptr(data)])
+            .unwrap();
+        R::context()
+            .and_then(|c| c.ptr("scene")?.ptr("collection")?.ptr("objects"))
+            .unwrap()
+            .exec("link", &[Arg::Ptr(camera)])
+            .unwrap();
+    }
+    super::set_camera_pointer(engine, "scene.camera", Some("Shot")).unwrap();
 }
 
 #[cfg(test)]
@@ -1606,4 +1767,352 @@ fn an_eevee_scene_rendered_on_cycles_here_stays_local_as_not_cycles() {
     );
     assert_eq!(result["farm"]["rendered_on"], "home");
     assert_ne!(result["device"], "OPTIX");
+}
+
+// --------------------------------------------------------------------------- //
+// render.sequence --farm remote
+// --------------------------------------------------------------------------- //
+
+/// What the scripted broker does with a sequence run.
+#[cfg(test)]
+#[derive(Clone)]
+enum SeqScript {
+    /// A worker on this backend rendered and the broker verified every frame.
+    Worker(Device, bool),
+    /// The broker stopped the batch with this reason (as the IPC client reports it).
+    Failed(&'static str),
+    /// An older broker refused the placement before any upload.
+    Outdated,
+    /// A broken broker hands this machine a unit of the batch.
+    AskHome,
+    /// A shared run: decline it, so the ordinary local path renders.
+    Decline,
+}
+
+#[cfg(test)]
+struct BatchRun {
+    result: Result<Value, CommandError>,
+    specs: Vec<RunSpec>,
+    /// frame_*.png files in out_dir, sorted, and the first pixel of the first one.
+    published: Vec<String>,
+    pixel: Option<[u8; 4]>,
+}
+
+/// The remote-batch contract against the real sequence handler, the real sealed export and
+/// real Blender, with only the broker scripted.
+#[cfg(test)]
+fn remote_sequence(
+    scene_engine: &'static str,
+    farm: bool,
+    script: SeqScript,
+    params: Value,
+) -> BatchRun {
+    use std::{cell::RefCell, rc::Rc};
+    struct Broker(SeqScript, Rc<RefCell<Vec<RunSpec>>>);
+    impl ba_protocol::farm::FarmClient for Broker {
+        fn available(&self, _: &str) -> bool {
+            true
+        }
+        fn local_only(&self, _: &str, _: &'static str) {}
+        fn run(
+            &self,
+            spec: &RunSpec,
+            scene: &[u8],
+            lane: &mut dyn RenderLane,
+        ) -> Result<Outcome, CommandError> {
+            self.1.borrow_mut().push(spec.clone());
+            assert!(scene.starts_with(b"BLENDER"));
+            assert_eq!(spec.recipe.product, Product::Sequence);
+            let units = || {
+                spec.frames
+                    .iter()
+                    .enumerate()
+                    .map(|(ordinal, &frame)| Unit {
+                        ordinal: ordinal as u32,
+                        frame,
+                        recipe_index: 0,
+                    })
+            };
+            let (device, exact) = match &self.0 {
+                SeqScript::Decline => return Ok(Outcome::Local("worker_unavailable")),
+                SeqScript::Outdated => return Ok(Outcome::Local("broker_refused")),
+                SeqScript::Failed(reason) => {
+                    return Err(CommandError::new(
+                        ErrorCode::InvalidState,
+                        format!("The remote batch stopped ({reason})"),
+                    )
+                    .with_details(json!({"reason": reason, "verified": 1})));
+                }
+                SeqScript::AskHome => {
+                    let unit = units().next().unwrap();
+                    lane.render(unit)?;
+                    unreachable!("the batch lane rendered a unit");
+                }
+                SeqScript::Worker(device, exact) => (*device, *exact),
+            };
+            let [w, h] = spec.recipe.dimensions().unwrap();
+            for unit in units() {
+                let pixels = [200, 40, unit.ordinal as u8, 255].repeat((w * h) as usize);
+                let png =
+                    ba_imaging::encode_png_rgba8(w, h, &pixels, ba_imaging::PngChannels::Rgba)
+                        .unwrap();
+                lane.verified(unit, &png, 11)?;
+            }
+            Ok(Outcome::Remote(RemoteReceipt {
+                device,
+                worker: "ef".repeat(32),
+                exact,
+            }))
+        }
+    }
+    blender_sys::shared_engine(move |engine| {
+        farm_test_scene(engine, scene_engine);
+        let specs = Rc::new(RefCell::new(Vec::new()));
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = crate::SessionState::new("farm-batch");
+        state.scratch_dir = dir.path().join("scratch");
+        std::fs::create_dir_all(&state.scratch_dir).unwrap();
+        let mut config = ba_protocol::BaConfig {
+            farm,
+            ..Default::default()
+        };
+        let registry = ba_spec::SpecRegistry::load_all();
+        let mut ctx = CommandContext {
+            engine,
+            state: &mut state,
+            config: &mut config,
+            registry: &registry,
+            registered_commands: &[],
+        };
+        let out = dir.path().join("out");
+        let mut params = params;
+        params["out_dir"] = json!(out);
+        render_plan::install(Some(Box::new(Broker(script, specs.clone()))));
+        let result = super::handle_sequence(&mut ctx, &params);
+        render_plan::install(None);
+        engine.file_reset(256, 256, 1, 24).unwrap();
+        let mut published: Vec<String> = std::fs::read_dir(&out)
+            .map(|entries| {
+                entries
+                    .filter_map(|e| e.ok()?.file_name().into_string().ok())
+                    .filter(|name| name.starts_with("frame_"))
+                    .collect()
+            })
+            .unwrap_or_default();
+        published.sort();
+        let pixel = published.first().map(|name| {
+            let (_, _, pixels) =
+                ba_imaging::decode_rgba8(&std::fs::read(out.join(name)).unwrap()).unwrap();
+            pixels[..4].try_into().unwrap()
+        });
+        let specs = specs.borrow().clone();
+        BatchRun {
+            result,
+            specs,
+            published,
+            pixel,
+        }
+    })
+}
+
+#[cfg(test)]
+fn batch_params(extra: Value) -> Value {
+    let mut params = json!({"farm": "remote", "frame_start": 1, "frame_end": 3, "width": 32,
+                            "height": 32, "samples": 1});
+    params
+        .as_object_mut()
+        .unwrap()
+        .extend(extra.as_object().unwrap().clone());
+    params
+}
+
+#[test]
+fn a_remote_batch_publishes_only_worker_frames_and_names_the_worker() {
+    let run = remote_sequence(
+        "CYCLES",
+        true,
+        SeqScript::Worker(Device::Optix, false),
+        batch_params(json!({"chunk_size": 2})),
+    );
+    let result = run.result.unwrap();
+    // One run for every frame: remote-only, uncalibrated, the caller's lease cap.
+    assert_eq!(run.specs.len(), 1);
+    let spec = &run.specs[0];
+    assert_eq!(spec.placement, Placement::Batch);
+    assert_eq!(spec.calibration, Calibration::Off);
+    assert_eq!(spec.frames, [1, 2, 3]);
+    assert_eq!(spec.chunk_size, 2);
+    assert_eq!(spec.recipe.device, Device::Cpu, "the recipe is the scene's");
+    assert_eq!(
+        run.published,
+        ["frame_0001.png", "frame_0002.png", "frame_0003.png"]
+    );
+    assert_eq!(run.pixel.unwrap()[..3], [200, 40, 0], "the worker's pixels");
+    // The worker's backend, never this machine's or MIXED.
+    assert_eq!(result["device"], "OPTIX", "{result}");
+    let farm = &result["farm"];
+    assert_eq!(farm["requested"], "remote");
+    assert_eq!(farm["rendered_on"], "worker");
+    assert_eq!(farm["worker"], "ef".repeat(32));
+    assert_eq!(farm["device"], "OPTIX");
+    assert_eq!(farm["profile"], "mixed");
+    assert_eq!(farm["pixel_comparison"], false);
+    assert_eq!(farm["frames"], 3);
+    assert_eq!(farm["home_frames"], 0);
+    assert_eq!(result["frames_rendered"], 3);
+    assert_eq!(result["first_render_in_session"], false);
+    assert_eq!(
+        result["frame_reuse"],
+        json!({"enabled": false, "reason": "farm_remote"})
+    );
+    assert!(result.get("farm_ineligibility").is_none());
+    let warnings = result["warnings"].to_string();
+    assert!(
+        warnings.contains("OPTIX") && warnings.contains("no pixel comparison"),
+        "{warnings}"
+    );
+    // The result fits the published schema.
+    let spec = ba_spec::SpecRegistry::find_command("render.sequence").unwrap();
+    let schema = &spec.result_schema["properties"]["farm"];
+    for key in schema["required"].as_array().unwrap() {
+        assert!(farm.get(key.as_str().unwrap()).is_some(), "{key}");
+    }
+    for key in farm.as_object().unwrap().keys() {
+        assert!(schema["properties"].get(key).is_some(), "{key}");
+    }
+
+    // An exact profile: no warning.
+    let run = remote_sequence(
+        "CYCLES",
+        true,
+        SeqScript::Worker(Device::Cpu, true),
+        batch_params(json!({})),
+    );
+    let result = run.result.unwrap();
+    assert_eq!(result["device"], "CPU");
+    assert_eq!(result["farm"]["profile"], "exact");
+    assert!(
+        !result["warnings"]
+            .to_string()
+            .contains("no pixel comparison")
+    );
+}
+
+#[test]
+fn a_single_frame_remote_batch_still_goes_to_the_worker() {
+    let run = remote_sequence(
+        "CYCLES",
+        true,
+        SeqScript::Worker(Device::Optix, true),
+        batch_params(json!({"frame_start": 2, "frame_end": 2})),
+    );
+    let result = run.result.unwrap();
+    assert_eq!(run.specs.len(), 1);
+    assert_eq!(run.specs[0].frames, [2]);
+    assert_eq!(run.published, ["frame_0002.png"]);
+    assert_eq!(result["farm"]["frames"], 1);
+}
+
+#[test]
+fn a_failed_or_refused_remote_batch_publishes_nothing_and_renders_nothing() {
+    for (script, reason) in [
+        (SeqScript::Failed("worker_offline"), "worker_offline"),
+        (SeqScript::Failed("remote_timeout"), "remote_timeout"),
+        (SeqScript::Outdated, "broker_refused"),
+        (SeqScript::AskHome, "home_render_refused"),
+    ] {
+        let run = remote_sequence("CYCLES", true, script, batch_params(json!({})));
+        let error = run.result.unwrap_err();
+        assert_eq!(
+            run.specs.len(),
+            1,
+            "{reason}: dispatched once, never retried"
+        );
+        assert!(
+            run.published.is_empty(),
+            "{reason}: published {:?}",
+            run.published
+        );
+        assert_eq!(
+            error.details.as_ref().unwrap()["reason"],
+            reason,
+            "{}",
+            error.message
+        );
+        if reason == "broker_refused" {
+            assert!(
+                error
+                    .fix_hint
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains("predates remote batches")
+            );
+            assert!(
+                error.message.contains("nothing was rendered"),
+                "{}",
+                error.message
+            );
+        }
+    }
+}
+
+#[test]
+fn unsupported_or_conflicting_remote_batches_fail_before_any_dispatch() {
+    // Asking for a shared-frame comparison that remote never makes.
+    for calibration in ["default", "strict"] {
+        let run = remote_sequence(
+            "CYCLES",
+            true,
+            SeqScript::Worker(Device::Optix, true),
+            batch_params(json!({"farm_calibration": calibration})),
+        );
+        assert_eq!(run.result.unwrap_err().code, ErrorCode::ValidationError);
+        assert!(run.specs.is_empty());
+    }
+    let run = remote_sequence(
+        "CYCLES",
+        true,
+        SeqScript::Worker(Device::Cpu, true),
+        batch_params(json!({"farm_calibration": "off"})),
+    );
+    assert!(run.result.is_ok());
+    // Not Cycles, the farm off, or a non 8-bit PNG: an error, never a local render.
+    for (engine, farm, extra, reason) in [
+        ("BLENDER_EEVEE", true, json!({}), "not_cycles"),
+        ("CYCLES", false, json!({}), "farm_disabled"),
+    ] {
+        let run = remote_sequence(
+            engine,
+            farm,
+            SeqScript::Worker(Device::Cpu, true),
+            batch_params(extra),
+        );
+        let error = run.result.unwrap_err();
+        assert_eq!(error.details.unwrap()["reason"], reason);
+        assert!(run.specs.is_empty() && run.published.is_empty());
+    }
+    let run = remote_sequence(
+        "CYCLES",
+        true,
+        SeqScript::Worker(Device::Cpu, true),
+        batch_params(json!({"farm": "everywhere"})),
+    );
+    assert_eq!(run.result.unwrap_err().code, ErrorCode::ValidationError);
+}
+
+#[test]
+fn the_default_sequence_placement_stays_shared() {
+    // Large enough to be worth distributing, so only the broker's decline keeps it here.
+    let mut params = batch_params(json!({"frame_end": 2, "width": 128, "height": 128}));
+    params.as_object_mut().unwrap().remove("farm");
+    let run = remote_sequence("CYCLES", true, SeqScript::Decline, params);
+    let result = run.result.unwrap();
+    assert_eq!(run.specs.len(), 1);
+    assert_eq!(run.specs[0].placement, Placement::Shared);
+    assert_eq!(run.specs[0].calibration, Calibration::Default);
+    // Declined: the ordinary local path rendered both frames here.
+    assert_eq!(run.published.len(), 2);
+    assert!(result.get("farm").is_none(), "{result}");
+    assert_eq!(result["farm_ineligibility"]["reason"], "worker_unavailable");
+    assert_eq!(result["device"], "CPU");
 }

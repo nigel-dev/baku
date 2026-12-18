@@ -141,6 +141,9 @@ pub struct Scheduler {
     cancelled: bool,
     /// Owners whose lease ran out since the last `expire`; reported once.
     losses: Vec<Owner>,
+    /// Keep each unit's final attempt for the home actor. A remote-only run has no home
+    /// lane to spend it on, so its single worker may use every attempt.
+    home_reserve: bool,
 }
 
 impl Scheduler {
@@ -184,7 +187,15 @@ impl Scheduler {
             chunk_size,
             cancelled: false,
             losses: Vec::new(),
+            home_reserve: true,
         })
+    }
+
+    /// A run that home never renders: remote lanes may take every attempt of a unit, so a
+    /// lost lease can be retried on the worker instead of stranding the unit's last attempt.
+    pub fn without_home_reserve(mut self) -> Self {
+        self.home_reserve = false;
+        self
     }
 
     /// Lease the next physical slice to `owner`, or `None` when there is nothing
@@ -201,9 +212,10 @@ impl Scheduler {
     }
 
     /// A live home actor can always take the last attempt. Do not spend it
-    /// on a lane that may yield, disconnect or return damaged bytes again.
+    /// on a lane that may yield, disconnect or return damaged bytes again,
+    /// unless the run has no home lane at all.
     fn delegable(&self, ordinal: u32) -> bool {
-        self.slots[ordinal as usize].attempts < MAX_ATTEMPTS - 1
+        self.slots[ordinal as usize].attempts < MAX_ATTEMPTS - u8::from(self.home_reserve)
     }
 
     /// Some unit has been leased at least once.
@@ -884,6 +896,48 @@ mod tests {
             commit_all(&mut s, fast, &l, 500, now);
         }
         assert!(s.complete());
+    }
+
+    #[test]
+    fn a_remote_only_run_spends_every_attempt_on_its_worker() {
+        let now = Instant::now();
+        let worker = owner(1);
+        // The shared default keeps the last attempt for home.
+        let mut shared = sched(1, 4);
+        for _ in 0..MAX_ATTEMPTS - 1 {
+            assert!(shared.pull_remote(worker, 1, now).is_some());
+            shared.release(worker);
+        }
+        assert!(!shared.can_delegate());
+        assert!(shared.pull_remote(worker, 1, now).is_none());
+        // Without a home lane the worker takes the third attempt, then the unit is dropped.
+        let mut batch = sched(1, 4).without_home_reserve();
+        for _ in 0..MAX_ATTEMPTS {
+            assert!(batch.can_delegate());
+            assert!(batch.pull_remote(worker, 1, now).is_some());
+            batch.release(worker);
+        }
+        assert!(batch.failed() && !batch.can_delegate());
+        assert!(batch.pull_remote(worker, 1, now).is_none());
+    }
+
+    #[test]
+    fn one_warm_worker_covers_a_long_run_in_capped_contiguous_leases() {
+        let mut now = Instant::now();
+        let worker = owner(1);
+        let mut s = sched(150, 64).without_home_reserve();
+        let mut sizes = Vec::new();
+        let mut next = 0;
+        while let Some(lease) = s.pull_remote(worker, 1, now) {
+            assert_eq!(lease.units[0].ordinal, next, "leases stay in run order");
+            next += lease.units.len() as u32;
+            sizes.push(lease.units.len());
+            commit_all(&mut s, worker, &lease, 100, now);
+            now += Duration::from_millis(1);
+        }
+        assert!(s.complete(), "{sizes:?}");
+        // Two cold single units, then slices capped at 64 until the remainder.
+        assert_eq!(sizes, [1, 1, 64, 64, 20]);
     }
 
     #[test]

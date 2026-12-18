@@ -139,6 +139,11 @@ impl Driver {
         self.home.release(&envelope.0, Reason::LocalPriority);
     }
 
+    /// The worker reported `reason` for its lease (`Failed`, `Decline`, ...).
+    pub fn decline(&self, envelope: &Envelope, reason: Reason) {
+        self.home.release(&envelope.0, reason);
+    }
+
     /// The transport has delivered a complete, authenticated frame. A bad
     /// container must still fail the real home decoder and never be journaled.
     pub async fn deliver(

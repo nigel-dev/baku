@@ -74,6 +74,23 @@ const MAX_RUNS: usize = 16;
 const MAX_PEERS: usize = 32;
 const HISTORY: usize = 8;
 
+/// Why a [`Placement::Batch`] run stopped without rendering anything at home. The detail
+/// always has a `reason`, plus the bound `worker` and the `verified`/`total` counts.
+#[derive(Debug)]
+pub struct Failure(pub Value);
+
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "remote batch failed: {}",
+            self.0["reason"].as_str().unwrap_or("unknown")
+        )
+    }
+}
+
+impl std::error::Error for Failure {}
+
 pub(crate) struct Bundle {
     pub scene: Arc<dyn AsRef<[u8]> + Send + Sync>,
     pub manifest: Manifest,
@@ -152,13 +169,21 @@ pub(crate) struct Run {
     remote_until: Option<Instant>,
     /// The worker that committed a [`Placement::Remote`] unit.
     remote: Option<RemoteReceipt>,
+    /// The one connection a [`Placement::Batch`] run may lease to, chosen at start.
+    bound: Option<Owner>,
 }
 
 impl Run {
     /// Whether a worker gets this run's units first, without a shared-frame
-    /// comparison or a transfer estimate. Only an explicit one-unit request.
+    /// comparison or a transfer estimate. Only an explicit request: one
+    /// still, or a remote-only batch.
     pub(crate) fn remote_first(&self) -> bool {
-        self.spec.placement == Placement::Remote
+        self.spec.placement != Placement::Shared
+    }
+
+    /// Home never renders a unit of this run.
+    pub(crate) fn remote_only(&self) -> bool {
+        self.spec.placement.remote_only()
     }
 
     /// A remote-first unit's wait for a worker lease is over: only home may take it.
@@ -209,7 +234,13 @@ impl Run {
                 Some(_) => {}
             }
         }
-        Ok(self.scheduler.pull_remote(owner, lanes, now))
+        let lease = self.scheduler.pull_remote(owner, lanes, now);
+        // A batch's wait covers only time its worker holds nothing; it re-arms
+        // on the next poll after this lease ends.
+        if lease.is_some() && self.remote_only() {
+            self.remote_until = None;
+        }
+        Ok(lease)
     }
 
     pub(crate) fn probing(&self, owner: Owner) -> bool {
@@ -277,6 +308,7 @@ impl Run {
             // A remote-first run never compares pixels, whatever the caller sent.
             "farm_calibration":if self.remote_first() {Calibration::Off} else {self.spec.calibration},
             "placement":self.spec.placement,
+            "worker":self.bound.and_then(|o| EndpointId::from_bytes(&o.peer).ok()).map(|id| id.to_string()),
             "provenance":self.trace,
         })
     }
@@ -680,6 +712,8 @@ impl Home {
     /// connection. A destroyed session name never reactivates its old grant.
     pub(crate) fn allowed(&self, s: &State, id: EndpointId, owner: Owner, run: &Run) -> bool {
         !run.cancel.is_cancelled()
+            // A batch is fenced to the one connection chosen when it started.
+            && run.bound.is_none_or(|bound| bound == owner)
             && s.peers.get(&id).is_some_and(|p| {
                 p.owner == owner
                     && self.matches(p.cohort, run.spec.recipe.device)
@@ -705,6 +739,154 @@ impl Home {
                     && s.trust.allowed(*id, generation)
                     && p.conn.open()
             })
+    }
+
+    /// The worker a [`Placement::Batch`] run would be bound to now, or the reason none can
+    /// take it. Unlike [`Self::ready`], a granted, compatible worker that is still warming
+    /// or finishing other work counts: the batch waits for it within its bounded wait.
+    pub fn batch_worker(&self, generation: Id, device: Device) -> Result<EndpointId, &'static str> {
+        let s = self.lock();
+        let owner = self.choose(&s, generation, device, None)?;
+        EndpointId::from_bytes(&owner.peer).map_err(|_| "worker_offline")
+    }
+
+    /// Prefer an idle lane, then this machine's exact profile, then a worker that already
+    /// staged `scene`. Ties follow the stable peer order. The error is the most specific
+    /// reason seen: a busy or refusing match, an incompatible profile, a missing session
+    /// grant, or no connected worker.
+    fn choose(
+        &self,
+        s: &State,
+        generation: Id,
+        device: Device,
+        scene: Option<Hash>,
+    ) -> Result<Owner, &'static str> {
+        if (self.0.upgrading)() {
+            return Err("broker_upgrading");
+        }
+        let mut reason = (0, "worker_offline");
+        let mut best: Option<((bool, bool, bool), Owner)> = None;
+        for (id, p) in &s.peers {
+            let mut note = |rank, why| {
+                if rank > reason.0 {
+                    reason = (rank, why);
+                }
+            };
+            if !s.trust.allowed(*id, generation) {
+                note(1, "session_not_granted");
+                continue;
+            }
+            if !self.matches(p.cohort, device) {
+                note(2, "no_compatible_worker");
+                continue;
+            }
+            if !p.conn.open() {
+                continue;
+            }
+            if !matches!(p.state, "idle" | "warming" | "rendering" | "calibrating") {
+                note(3, p.reason.unwrap_or("worker_busy"));
+                continue;
+            }
+            let rank = (
+                p.state == "idle",
+                self.exact(p.cohort, device),
+                scene.is_some() && p.last_scene == scene,
+            );
+            if best.is_none_or(|(top, _)| rank > top) {
+                best = Some((rank, p.owner));
+            }
+        }
+        best.map(|(_, owner)| owner).ok_or(reason.1)
+    }
+
+    /// Why a batch can no longer finish, or None while its bound worker may still deliver.
+    /// Every failure leaves the units uncommitted at home: nothing falls back to this lane.
+    fn batch_failure(&self, s: &State, r: &Run, now: Instant) -> Option<Value> {
+        let worker = r.bound.and_then(|o| EndpointId::from_bytes(&o.peer).ok());
+        let fail = |detail: Value| {
+            let mut detail = detail;
+            detail["worker"] = worker.map(|id| id.to_string()).into();
+            detail["verified"] = r.scheduler.verified().into();
+            detail["total"] = r.spec.frames.len().into();
+            Some(detail)
+        };
+        let reason = |why: &str| json!({ "reason": why });
+        // Every frame is verified: a later loss cannot take them back.
+        if r.scheduler.complete() {
+            return None;
+        }
+        if !(self.0.check)(&r.spec.session, r.generation) {
+            return fail(reason("session_closed"));
+        }
+        if r.scheduler.failed() {
+            let mut detail = reason("attempt_limit");
+            if let Some(after) = r.refusal.as_ref().and_then(|v| v["reason"].as_str()) {
+                detail["after"] = after.into();
+            }
+            return fail(detail);
+        }
+        let (Some(bound), Some(id)) = (r.bound, worker) else {
+            return fail(reason("worker_unavailable"));
+        };
+        if !s.trust.admitted(id) {
+            return fail(reason("worker_revoked"));
+        }
+        if !s.trust.allowed(id, r.generation) {
+            return fail(reason("session_not_granted"));
+        }
+        if r.declined.contains(&bound.peer) {
+            return fail(
+                r.refusal
+                    .clone()
+                    .unwrap_or_else(|| reason("worker_render_failed")),
+            );
+        }
+        let Some(peer) = s
+            .peers
+            .get(&id)
+            .filter(|p| p.owner == bound && p.conn.open())
+        else {
+            // The bound connection ended (a reconnect has a new epoch): a loss. Name a
+            // rejected result if that is what ended it.
+            return fail(
+                r.refusal
+                    .clone()
+                    .filter(|v| v["reason"] == "invalid_result")
+                    .unwrap_or_else(|| reason("worker_offline")),
+            );
+        };
+        if r.scheduler.in_flight() == 0 && r.remote_expired(now) {
+            let mut detail = reason("remote_timeout");
+            detail["worker_state"] = peer.state.into();
+            if let Some(why) = peer.reason {
+                detail["worker_reason"] = why.into();
+            }
+            return fail(detail);
+        }
+        None
+    }
+
+    /// One poll of a batch: fail it, or re-arm its wait whenever the bound worker holds no
+    /// lease (before its first lease, after a yield, between leases).
+    fn batch_turn(&self, s: &mut State, id: Id, now: Instant) -> Result<()> {
+        let r = s.runs.get_mut(&id).context("run closed")?;
+        if r.cancel.is_cancelled() {
+            return Ok(());
+        }
+        r.scheduler.expire(now);
+        let r = s.runs.get(&id).context("run closed")?;
+        if let Some(detail) = self.batch_failure(s, r, now) {
+            let r = s.runs.get_mut(&id).context("run closed")?;
+            r.refusal = Some(detail.clone());
+            return Err(Failure(detail).into());
+        }
+        let r = s.runs.get_mut(&id).context("run closed")?;
+        if r.scheduler.in_flight() > 0 {
+            r.remote_until = None;
+        } else if r.remote_until.is_none() && !r.scheduler.complete() {
+            r.remote_until = Some(now + remote_wait(r.bundle.manifest.len));
+        }
+        Ok(())
     }
 
     /// Space on the filesystem where the broker stages actor uploads.
@@ -759,16 +941,22 @@ impl Home {
                     Placement::Remote => {
                         spec.frames.len() == 1 && spec.recipe.product.portable()
                     }
+                    // Whole sequence frames only: never a tile or a sample range.
+                    Placement::Batch => spec.recipe.product == crate::Product::Sequence,
                 },
             "invalid run"
         );
-        if !(self.0.check)(&spec.session, generation)
-            || !self.can_offer(
+        let batch = spec.placement.remote_only();
+        let open = if batch {
+            self.batch_worker(generation, spec.recipe.device).is_ok()
+        } else {
+            self.can_offer(
                 generation,
                 spec.recipe.device,
                 spec.recipe.product.portable(),
             )
-        {
+        };
+        if !(self.0.check)(&spec.session, generation) || !open {
             return Ok(None);
         }
         let manifest = Manifest::from_bytes(scene.as_ref(), spec.recipe)?;
@@ -776,6 +964,9 @@ impl Home {
         let digest = sha256(&descriptor);
         let id = random();
         let mut scheduler = Scheduler::new(&spec.frames, spec.chunk_size)?;
+        if batch {
+            scheduler = scheduler.without_home_reserve();
+        }
         let journal = Journal::create(&self.0.dir, id, generation, digest, manifest.recipe_hash())?;
         let journal = Arc::new(RunJournal(Mutex::new(Some(journal))));
         let mut s = self.lock();
@@ -789,12 +980,22 @@ impl Home {
         let now = self.now();
         // A shared run starts on home, which also renders every calibration
         // reference. A remote-first run leaves its unit for a worker's offer.
-        let (first, remote_until) = if spec.placement == Placement::Remote {
-            (None, Some(now + remote_wait(manifest.len)))
-        } else {
-            let ready = s.peers.len() + 1;
-            let first = scheduler.pull(LOCAL, ready, now).context("empty run")?;
-            (Some(first), None)
+        // A batch binds the worker now, preferring one that already staged this scene.
+        let (first, remote_until, bound) = match spec.placement {
+            Placement::Remote => (None, Some(now + remote_wait(manifest.len)), None),
+            Placement::Batch => {
+                let Ok(owner) =
+                    self.choose(&s, generation, spec.recipe.device, Some(manifest.sha256))
+                else {
+                    return Ok(None);
+                };
+                (None, Some(now + remote_wait(manifest.len)), Some(owner))
+            }
+            Placement::Shared => {
+                let ready = s.peers.len() + 1;
+                let first = scheduler.pull(LOCAL, ready, now).context("empty run")?;
+                (Some(first), None, None)
+            }
         };
         s.runs.insert(
             id,
@@ -828,6 +1029,7 @@ impl Home {
                 local_frame: None,
                 remote_until,
                 remote: None,
+                bound,
             },
         );
         s.order.push_back(id);
@@ -1143,10 +1345,16 @@ impl RunHandle {
                 let ready = s.peers.len() + 1;
                 let now = self.home.now();
                 let r = s.runs.get(&self.id).context("run closed")?;
-                // None: a worker may still take this remote-first unit.
-                let turn = match r.remote_until {
-                    None => Some(None),
-                    Some(_) => self.home.remote_fallback(&s, r, now).map(Some),
+                // None: a worker may still take this remote-first unit. A batch
+                // never has a home turn; it either progresses or fails here.
+                let turn = if r.remote_only() {
+                    self.home.batch_turn(&mut s, self.id, now)?;
+                    None
+                } else {
+                    match r.remote_until {
+                        None => Some(None),
+                        Some(_) => self.home.remote_fallback(&s, r, now).map(Some),
+                    }
                 };
                 let r = s.runs.get_mut(&self.id).context("run closed")?;
                 ensure!(!r.cancel.is_cancelled(), "cancelled");
@@ -1828,5 +2036,433 @@ mod remote_first {
         assert_eq!(decoded, pixels);
         assert!(matches!(poll(&mut run), Some(Event::Complete)));
         assert_eq!(run.remote().unwrap().device, Device::Optix);
+    }
+
+    // ----------------------------------------------------------------------- //
+    // Placement::Batch: one bound worker, never home
+    // ----------------------------------------------------------------------- //
+
+    use crate::{home::testing::Envelope, wire::Reason};
+
+    fn batch(frames: std::ops::Range<i32>, chunk_size: u32) -> RunSpec {
+        RunSpec {
+            chunk_size,
+            calibration: Calibration::Off,
+            ..spec(Placement::Batch, frames.collect(), Device::Cpu)
+        }
+    }
+
+    /// One poll that may fail: None while the batch must wait.
+    fn step(run: &mut RunHandle) -> Option<Result<Event>> {
+        let mut next = pin!(run.next());
+        match next
+            .as_mut()
+            .poll(&mut TaskContext::from_waker(Waker::noop()))
+        {
+            Poll::Ready(event) => Some(event),
+            Poll::Pending => None,
+        }
+    }
+
+    /// The batch's failure detail; it must never have handed home a unit.
+    fn failure(run: &mut RunHandle) -> Value {
+        match step(run) {
+            Some(Err(error)) => error
+                .downcast_ref::<Failure>()
+                .unwrap_or_else(|| panic!("not a batch failure: {error:#}"))
+                .0
+                .clone(),
+            Some(Ok(Event::Render { .. })) => panic!("home was asked to render a batch unit"),
+            other => panic!("expected a failure, got {:?}", other.map(|e| e.is_ok())),
+        }
+    }
+
+    /// Lease, deliver and drain every unit the bound worker can take on one offer.
+    async fn render_offer(rig: &Rig, run: &mut RunHandle, envelope: &Envelope) -> Vec<usize> {
+        let mut sizes = Vec::new();
+        while let Some(lease) = rig.driver.take(envelope).unwrap() {
+            let ordinals: Vec<u32> = lease.ordinals().collect();
+            assert!(ordinals.windows(2).all(|w| w[1] == w[0] + 1));
+            assert!((1..=64).contains(&lease.units.len()));
+            sizes.push(lease.units.len());
+            for unit in &lease.units {
+                rig.driver
+                    .deliver(envelope, lease.attempt, *unit, png(unit.ordinal as u8))
+                    .await
+                    .unwrap();
+                let Some(Ok(Event::Verified { unit: got, .. })) = step(run) else {
+                    panic!("expected the verified unit");
+                };
+                assert_eq!(got, *unit);
+            }
+        }
+        sizes
+    }
+
+    fn second(rig: &mut Rig, key: u8, cohort: Cohort) -> Participant {
+        let mut lane = Participant::new(SecretKey::from_bytes(&[key; 32]).public(), cohort);
+        let addr = EndpointAddr::from_parts(
+            rig.driver.home.id(),
+            [TransportAddr::Ip(SocketAddr::from((
+                Ipv4Addr::LOCALHOST,
+                4433,
+            )))],
+        );
+        let ticket = rig
+            .driver
+            .home
+            .host(lane.id, GENERATION, addr)
+            .unwrap()
+            .unwrap()
+            .encode();
+        assert!(rig.driver.connect(&mut lane, Some(&ticket)).unwrap());
+        lane
+    }
+
+    #[tokio::test]
+    async fn a_batch_runs_every_frame_on_one_bound_worker_and_never_home() {
+        let mut rig = rig(CPU, CPU, false);
+        let mut run = rig
+            .driver
+            .home
+            .start(batch(0..150, 64), GENERATION, scene())
+            .unwrap()
+            .unwrap();
+        // The worker chosen at start is the only lane: a second paired worker gets nothing.
+        let other = second(&mut rig, 102, CPU);
+        assert!(rig.driver.offer(other).unwrap().is_none());
+        assert!(step(&mut run).is_none(), "home must wait, never render");
+        let envelope = rig
+            .driver
+            .offer(rig.lane)
+            .unwrap()
+            .expect("bound worker offer");
+        rig.driver.fetch(&envelope).unwrap();
+        let sizes = render_offer(&rig, &mut run, &envelope).await;
+        // More than 64 frames: several leases, all on the one prepared offer.
+        assert!(sizes.len() > 2, "{sizes:?}");
+        assert_eq!(sizes.iter().sum::<usize>(), 150);
+        assert!(matches!(step(&mut run), Some(Ok(Event::Complete))));
+        let receipt = run.remote().expect("worker receipt");
+        assert_eq!(receipt.worker, rig.lane.id.to_string());
+        assert!(receipt.exact);
+        let s = rig.driver.home.lock();
+        let r = &s.runs[&run.id()];
+        assert_eq!(r.local_count, 0);
+        assert_eq!(r.contributors.values().sum::<u32>(), 150);
+        let job = r.summary();
+        assert_eq!(job["placement"], "batch");
+        assert_eq!(job["farm_calibration"], "off");
+        assert_eq!(job["worker"], rig.lane.id.to_string());
+        assert_eq!(job["home_frames"], 0);
+    }
+
+    #[tokio::test]
+    async fn a_single_frame_batch_is_a_worker_unit() {
+        let rig = rig(CPU, CPU, false);
+        let mut run = rig
+            .driver
+            .home
+            .start(batch(42..43, 10), GENERATION, scene())
+            .unwrap()
+            .unwrap();
+        let envelope = rig.driver.offer(rig.lane).unwrap().unwrap();
+        rig.driver.fetch(&envelope).unwrap();
+        assert_eq!(render_offer(&rig, &mut run, &envelope).await, [1]);
+        assert!(matches!(step(&mut run), Some(Ok(Event::Complete))));
+        assert!(run.remote().is_some());
+    }
+
+    #[test]
+    fn a_batch_names_why_no_worker_can_take_it() {
+        // No grant for this session's generation.
+        let rig = rig(CPU, CPU, false);
+        assert_eq!(
+            rig.driver.home.batch_worker([8; 16], Device::Cpu),
+            Err("session_not_granted")
+        );
+        // Granted but a different compute class.
+        assert_eq!(
+            rig.driver.home.batch_worker(GENERATION, Device::Optix),
+            Err("no_compatible_worker")
+        );
+        let mut optix = batch(0..2, 1);
+        optix.recipe.device = Device::Optix;
+        assert!(
+            rig.driver
+                .home
+                .start(optix, GENERATION, scene())
+                .unwrap()
+                .is_none()
+        );
+        // Yielded to local work.
+        rig.driver.credit(rig.lane, false).unwrap();
+        assert_eq!(
+            rig.driver.home.batch_worker(GENERATION, Device::Cpu),
+            Err("local_priority")
+        );
+        // Gone.
+        rig.driver.disconnect(rig.lane);
+        assert_eq!(
+            rig.driver.home.batch_worker(GENERATION, Device::Cpu),
+            Err("worker_offline")
+        );
+        assert!(
+            rig.driver
+                .home
+                .start(batch(0..2, 1), GENERATION, scene())
+                .unwrap()
+                .is_none()
+        );
+        // A batch is whole sequence frames only.
+        let mut tile = batch(0..2, 1);
+        tile.recipe.product = Product::Tile;
+        assert!(rig.driver.home.start(tile, GENERATION, scene()).is_err());
+    }
+
+    #[tokio::test]
+    async fn losing_the_bound_worker_fails_the_batch_without_a_home_render() {
+        let mut rig = rig(CPU, CPU, false);
+        let mut run = rig
+            .driver
+            .home
+            .start(batch(0..6, 2), GENERATION, scene())
+            .unwrap()
+            .unwrap();
+        let envelope = rig.driver.offer(rig.lane).unwrap().unwrap();
+        rig.driver.fetch(&envelope).unwrap();
+        let lease = rig.driver.take(&envelope).unwrap().unwrap();
+        rig.driver
+            .deliver(&envelope, lease.attempt, lease.units[0], png(1))
+            .await
+            .unwrap();
+        assert!(matches!(step(&mut run), Some(Ok(Event::Verified { .. }))));
+        rig.driver.disconnect(rig.lane);
+        let detail = failure(&mut run);
+        assert_eq!(detail["reason"], "worker_offline", "{detail}");
+        assert_eq!(detail["worker"], rig.lane.id.to_string());
+        assert_eq!(detail["verified"], 1);
+        assert_eq!(detail["total"], 6);
+        // The same machine reconnecting is a new connection: the batch stays failed.
+        let mut lane = rig.lane;
+        assert!(rig.driver.connect(&mut lane, None).unwrap());
+        assert!(rig.driver.offer(lane).unwrap().is_none());
+        assert_eq!(failure(&mut run)["reason"], "worker_offline");
+        assert_eq!(rig.driver.home.lock().runs[&run.id()].local_count, 0);
+    }
+
+    #[tokio::test]
+    async fn a_loss_after_the_last_commit_cannot_fail_a_complete_batch() {
+        let rig = rig(CPU, CPU, false);
+        let mut run = rig
+            .driver
+            .home
+            .start(batch(0..2, 1), GENERATION, scene())
+            .unwrap()
+            .unwrap();
+        let envelope = rig.driver.offer(rig.lane).unwrap().unwrap();
+        rig.driver.fetch(&envelope).unwrap();
+        for n in 0..2 {
+            let lease = rig.driver.take(&envelope).unwrap().unwrap();
+            rig.driver
+                .deliver(&envelope, lease.attempt, lease.units[0], png(n))
+                .await
+                .unwrap();
+        }
+        // Both receipts are durable but not yet delivered when the worker goes away.
+        rig.driver.disconnect(rig.lane);
+        for _ in 0..2 {
+            assert!(matches!(step(&mut run), Some(Ok(Event::Verified { .. }))));
+        }
+        assert!(matches!(step(&mut run), Some(Ok(Event::Complete))));
+        assert!(run.remote().is_some());
+    }
+
+    #[tokio::test]
+    async fn a_failed_or_invalid_unit_fails_the_batch() {
+        for reason in [Reason::Failed, Reason::Invalid, Reason::NoSandbox] {
+            let rig = rig(CPU, CPU, false);
+            let mut run = rig
+                .driver
+                .home
+                .start(batch(0..3, 1), GENERATION, scene())
+                .unwrap()
+                .unwrap();
+            let envelope = rig.driver.offer(rig.lane).unwrap().unwrap();
+            rig.driver.fetch(&envelope).unwrap();
+            // An earlier yield must not mask the real refusal.
+            rig.driver.take(&envelope).unwrap().unwrap();
+            rig.driver.yield_to_local(&envelope);
+            assert!(step(&mut run).is_none());
+            rig.driver.credit(rig.lane, true).unwrap();
+            let envelope = rig.driver.offer(rig.lane).unwrap().unwrap();
+            rig.driver.fetch(&envelope).unwrap();
+            rig.driver.take(&envelope).unwrap().unwrap();
+            rig.driver.decline(&envelope, reason);
+            let detail = failure(&mut run);
+            let expected = match reason {
+                Reason::Failed => "worker_render_failed",
+                Reason::Invalid => "invalid_result",
+                _ => "no_sandbox",
+            };
+            assert_eq!(detail["reason"], expected, "{detail}");
+            assert_eq!(rig.driver.home.lock().runs[&run.id()].local_count, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_yield_resumes_on_the_same_worker_within_the_wait_and_times_out_after() {
+        let rig = rig(CPU, CPU, false);
+        let mut run = rig
+            .driver
+            .home
+            .start(batch(0..4, 1), GENERATION, scene())
+            .unwrap()
+            .unwrap();
+        let envelope = rig.driver.offer(rig.lane).unwrap().unwrap();
+        rig.driver.fetch(&envelope).unwrap();
+        let lease = rig.driver.take(&envelope).unwrap().unwrap();
+        rig.driver
+            .deliver(&envelope, lease.attempt, lease.units[0], png(0))
+            .await
+            .unwrap();
+        assert!(matches!(step(&mut run), Some(Ok(Event::Verified { .. }))));
+        // Local priority on the worker: the batch waits, home renders nothing.
+        rig.driver.take(&envelope).unwrap().unwrap();
+        rig.driver.yield_to_local(&envelope);
+        rig.driver.advance(wait() - Duration::from_secs(1));
+        assert!(step(&mut run).is_none());
+        // Credit returns in time: the same connection resumes. The released frame re-enters
+        // the queue behind the untouched ones, as in a shared run.
+        rig.driver.credit(rig.lane, true).unwrap();
+        let envelope = rig.driver.offer(rig.lane).unwrap().unwrap();
+        rig.driver.fetch(&envelope).unwrap();
+        let lease = rig.driver.take(&envelope).unwrap().unwrap();
+        assert_eq!(lease.units[0].ordinal, 2);
+        rig.driver
+            .deliver(&envelope, lease.attempt, lease.units[0], png(1))
+            .await
+            .unwrap();
+        assert!(matches!(step(&mut run), Some(Ok(Event::Verified { .. }))));
+        // A second yield that outlasts the wait fails the batch.
+        rig.driver.take(&envelope).unwrap().unwrap();
+        rig.driver.yield_to_local(&envelope);
+        assert!(
+            step(&mut run).is_none(),
+            "the wait restarts after the yield"
+        );
+        rig.driver.advance(wait());
+        let detail = failure(&mut run);
+        assert_eq!(detail["reason"], "remote_timeout", "{detail}");
+        assert_eq!(detail["worker_state"], "yielded");
+        assert_eq!(detail["worker_reason"], "local_priority");
+        assert_eq!(detail["verified"], 2);
+        // A worker cannot lease after the wait, even with credit.
+        rig.driver.credit(rig.lane, true).unwrap();
+        assert!(rig.driver.offer(rig.lane).unwrap().is_none());
+        assert_eq!(rig.driver.home.lock().runs[&run.id()].local_count, 0);
+    }
+
+    #[tokio::test]
+    async fn a_batch_spends_the_home_attempt_on_its_worker_then_fails() {
+        let rig = rig(CPU, CPU, false);
+        let mut run = rig
+            .driver
+            .home
+            .start(batch(0..1, 1), GENERATION, scene())
+            .unwrap()
+            .unwrap();
+        for _ in 0..crate::scheduler::MAX_ATTEMPTS {
+            rig.driver.credit(rig.lane, true).unwrap();
+            let envelope = rig.driver.offer(rig.lane).unwrap().expect("retry offer");
+            rig.driver.fetch(&envelope).unwrap();
+            let lease = rig.driver.take(&envelope).unwrap().expect("attempt lease");
+            assert_eq!(lease.units[0].ordinal, 0);
+            rig.driver.yield_to_local(&envelope);
+        }
+        let detail = failure(&mut run);
+        assert_eq!(detail["reason"], "attempt_limit", "{detail}");
+        assert_eq!(detail["after"], "local_priority");
+        assert_eq!(rig.driver.home.lock().runs[&run.id()].local_count, 0);
+    }
+
+    #[tokio::test]
+    async fn the_first_lease_must_arrive_within_the_staging_wait() {
+        let rig = rig(CPU, CPU, false);
+        let mut run = rig
+            .driver
+            .home
+            .start(batch(0..2, 1), GENERATION, scene())
+            .unwrap()
+            .unwrap();
+        // Busy elsewhere (warming) but compatible: the batch waits for it.
+        rig.driver
+            .home
+            .lock()
+            .peers
+            .get_mut(&rig.lane.id)
+            .unwrap()
+            .state = "rendering";
+        rig.driver.advance(wait() - Duration::from_secs(1));
+        assert!(step(&mut run).is_none());
+        rig.driver.advance(Duration::from_secs(1));
+        let detail = failure(&mut run);
+        assert_eq!(detail["reason"], "remote_timeout", "{detail}");
+        assert_eq!(detail["verified"], 0);
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_batch_fences_its_worker_and_home() {
+        let rig = rig(CPU, CPU, false);
+        let mut run = rig
+            .driver
+            .home
+            .start(batch(0..4, 2), GENERATION, scene())
+            .unwrap()
+            .unwrap();
+        let envelope = rig.driver.offer(rig.lane).unwrap().unwrap();
+        rig.driver.fetch(&envelope).unwrap();
+        let lease = rig.driver.take(&envelope).unwrap().unwrap();
+        run.cancel();
+        let Err(error) = run.next().await else {
+            panic!("a cancelled batch delivered an event");
+        };
+        assert!(error.downcast_ref::<Failure>().is_none(), "{error:#}");
+        assert!(
+            rig.driver
+                .deliver(&envelope, lease.attempt, lease.units[0], png(2))
+                .await
+                .is_err()
+        );
+        assert!(
+            rig.driver
+                .take(&envelope)
+                .map_or(true, |lease| lease.is_none())
+        );
+        let s = rig.driver.home.lock();
+        assert_eq!(s.runs[&run.id()].local_count, 0);
+        assert_eq!(s.runs[&run.id()].scheduler.verified(), 0);
+    }
+
+    #[tokio::test]
+    async fn revoking_the_session_grant_fails_the_batch() {
+        let rig = rig(CPU, CPU, false);
+        let mut run = rig
+            .driver
+            .home
+            .start(batch(0..4, 2), GENERATION, scene())
+            .unwrap()
+            .unwrap();
+        let envelope = rig.driver.offer(rig.lane).unwrap().unwrap();
+        rig.driver.fetch(&envelope).unwrap();
+        let lease = rig.driver.take(&envelope).unwrap().unwrap();
+        assert!(rig.driver.home.revoke(&rig.lane.id.to_string()).unwrap());
+        assert!(
+            rig.driver
+                .deliver(&envelope, lease.attempt, lease.units[0], png(2))
+                .await
+                .is_err()
+        );
+        assert_eq!(failure(&mut run)["reason"], "worker_revoked");
     }
 }

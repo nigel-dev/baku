@@ -1318,3 +1318,224 @@ async fn a_renderer_that_does_not_carry_retires_after_every_offer() -> Result<()
     a.stop().await?;
     rig.server.shutdown().await
 }
+
+// --------------------------------------------------------------------------- //
+// Remote-only batches: one bound worker, never home
+// --------------------------------------------------------------------------- //
+
+fn batch(frames: usize) -> RunSpec {
+    RunSpec {
+        frames: (0..frames as i32).collect(),
+        chunk_size: 64,
+        calibration: ba_protocol::farm::Calibration::Off,
+        placement: ba_protocol::farm::Placement::Batch,
+        ..spec()
+    }
+}
+
+/// Drive a batch to its end. Home is never asked to render; returns the verified ordinals
+/// or the broker's failure detail.
+async fn finish_batch(
+    run: &mut RunHandle,
+    total: usize,
+) -> Result<Result<BTreeSet<u32>, serde_json::Value>> {
+    let mut verified = BTreeSet::new();
+    timeout(WAIT, async {
+        loop {
+            match run.next().await {
+                Ok(Event::Render { unit, .. }) => {
+                    anyhow::bail!("home was asked to render frame {}", unit.frame)
+                }
+                Ok(Event::Verified {
+                    unit, png, done, ..
+                }) => {
+                    ensure!(verified.insert(unit.ordinal), "double commit");
+                    assert_eq!(done as usize, verified.len());
+                    let mut reader = png::Decoder::new(std::io::Cursor::new(png)).read_info()?;
+                    let mut image = vec![0; reader.output_buffer_size().unwrap()];
+                    reader.next_frame(&mut image)?;
+                    assert_eq!(image[0], unit.ordinal as u8);
+                }
+                Ok(Event::Complete) => {
+                    ensure!(verified.len() == total, "lost units");
+                    return Ok(Ok(verified));
+                }
+                Err(error) => {
+                    return match error.downcast_ref::<ba_farm::broker::Failure>() {
+                        Some(failure) => Ok(Err(failure.0.clone())),
+                        None => Err(error),
+                    };
+                }
+            }
+        }
+    })
+    .await?
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_remote_batch_streams_many_leases_to_one_worker_and_none_home() -> Result<()> {
+    let rig = Rig::new().await?;
+    let a = rig.pair("a").await?;
+    let b = rig.pair("b").await?;
+    let mut run = rig
+        .home
+        .start(batch(70), GENERATION, scene())?
+        .context("batch")?;
+    finish_batch(&mut run, 70)
+        .await?
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let receipt = run.remote().context("worker receipt")?;
+    let (bound, idle) = if receipt.worker == a.worker.id().to_string() {
+        (&a, &b)
+    } else {
+        (&b, &a)
+    };
+    assert_eq!(receipt.worker, bound.worker.id().to_string());
+    assert!(receipt.exact);
+    drop(run);
+    let job = &rig.home.snapshot()["jobs"][0];
+    assert_eq!(job["placement"], "batch", "{job}");
+    assert_eq!(job["home_frames"], 0, "{job}");
+    assert_eq!(job["verified"], 70, "{job}");
+    assert_eq!(job["retries"], 0, "{job}");
+    assert_eq!(job["lanes"].as_array().unwrap().len(), 1, "{job}");
+    assert_eq!(job["worker"], receipt.worker, "{job}");
+    assert_eq!(bound.lane.calls.load(SeqCst), 70);
+    assert_eq!(
+        idle.lane.calls.load(SeqCst),
+        0,
+        "a second worker took batch frames"
+    );
+    // One staging: the scene crossed once for the whole batch.
+    assert!(
+        job["input_bytes_sent"].as_u64().unwrap() < 2 * scene().len() as u64,
+        "{job}"
+    );
+    a.stop().await?;
+    b.stop().await?;
+    rig.server.shutdown().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_remote_batch_fails_without_home_frames_on_an_invalid_result() -> Result<()> {
+    let rig = Rig::new().await?;
+    let a = rig.pair("a").await?;
+    a.lane.corrupt.store(true, SeqCst);
+    let mut run = rig
+        .home
+        .start(batch(5), GENERATION, scene())?
+        .context("batch")?;
+    let detail = finish_batch(&mut run, 5)
+        .await?
+        .expect_err("corrupt batch succeeded");
+    assert!(
+        matches!(
+            detail["reason"].as_str(),
+            Some("invalid_result" | "worker_offline")
+        ),
+        "{detail}"
+    );
+    assert_eq!(detail["worker"], a.worker.id().to_string());
+    assert_eq!(detail["verified"], 0);
+    drop(run);
+    assert_eq!(rig.home.snapshot()["jobs"][0]["home_frames"], 0);
+    assert_eq!(
+        a.lane.calls.load(SeqCst),
+        1,
+        "no retry after a refused result"
+    );
+    a.stop().await?;
+    rig.server.shutdown().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn losing_the_batch_worker_mid_lease_fails_and_never_moves_to_another() -> Result<()> {
+    let rig = Rig::new().await?;
+    let a = rig.pair("a").await?;
+    a.lane.hold.store(true, SeqCst);
+    let mut run = rig
+        .home
+        .start(batch(8), GENERATION, scene())?
+        .context("batch")?;
+    // The batch binds `a` at start; `b` pairs afterwards and must stay idle.
+    let b = rig.pair("b").await?;
+    wait(|| a.lane.active.load(SeqCst) > 0).await?;
+    a.stop().await?;
+    let detail = finish_batch(&mut run, 8)
+        .await?
+        .expect_err("lost batch succeeded");
+    assert_eq!(detail["reason"], "worker_offline", "{detail}");
+    drop(run);
+    assert_eq!(rig.home.snapshot()["jobs"][0]["home_frames"], 0);
+    assert_eq!(b.lane.calls.load(SeqCst), 0);
+    b.stop().await?;
+    rig.server.shutdown().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancelling_a_remote_batch_stops_its_worker() -> Result<()> {
+    let rig = Rig::new().await?;
+    let a = rig.pair("a").await?;
+    a.lane.hold.store(true, SeqCst);
+    let mut run = rig
+        .home
+        .start(batch(8), GENERATION, scene())?
+        .context("batch")?;
+    wait(|| a.lane.active.load(SeqCst) > 0).await?;
+    run.cancel();
+    let Err(error) = run.next().await else {
+        anyhow::bail!("a cancelled batch delivered an event");
+    };
+    assert!(error.downcast_ref::<ba_farm::broker::Failure>().is_none());
+    wait(|| a.lane.stopped.load(SeqCst) == 1).await?;
+    assert_eq!(rig.home.snapshot()["jobs"][0]["verified"], 0);
+    drop(run);
+    assert_eq!(rig.home.snapshot()["jobs"][0]["home_frames"], 0);
+    a.stop().await?;
+    rig.server.shutdown().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn back_to_back_batches_and_stills_reuse_one_warm_lane() -> Result<()> {
+    let rig = Rig::new().await?;
+    let w = pair_warm(&rig, "warm").await?;
+    let mut run = rig
+        .home
+        .start(batch(3), GENERATION, scene())?
+        .context("batch")?;
+    finish_batch(&mut run, 3)
+        .await?
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    drop(run);
+    assert_eq!(
+        w.keep.retired.load(SeqCst),
+        0,
+        "a clean batch keeps its lane"
+    );
+    w.idle(&rig).await?;
+    // The next batch of the identical scene carries the verified spool.
+    let mut run = rig
+        .home
+        .start(batch(4), GENERATION, scene())?
+        .context("batch")?;
+    finish_batch(&mut run, 4)
+        .await?
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    drop(run);
+    let scenes = w.scenes();
+    assert_eq!(scenes.len(), 7);
+    assert!(
+        scenes.iter().all(|s| *s == scenes[0]),
+        "one spool for both batches"
+    );
+    assert_eq!(w.carried(), 1);
+    assert_eq!(w.keep.retired.load(SeqCst), 0);
+    w.idle(&rig).await?;
+    // A still of the same scene still reuses it too.
+    assert_eq!(still_of(&rig, 2, scene()).await?, 0);
+    assert_eq!(w.carried(), 2);
+    w.task.abort();
+    let _ = w.task.await;
+    w.worker.shutdown().await?;
+    rig.server.shutdown().await
+}

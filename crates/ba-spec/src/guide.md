@@ -364,6 +364,8 @@ farm
   at least two samples and no compositor. Check farm.split for the actual ranges.
   Use the scene camera and device. No local comparison runs, even for a different GPU.
   Check farm.rendered_on and farm_ineligibility for local fallback.
+  ba render.sequence --farm remote --out_dir DIR renders every frame on one paired worker, one
+  sealed scene, no calibration and nothing here; any refusal or loss fails with details.reason.
 
 physics
   Start with ba fluid presets or ba.fluid.presets() instead of a custom harness.

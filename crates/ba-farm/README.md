@@ -133,6 +133,40 @@ and `device` in the result. If no eligible worker takes the job in time or
 the worker returns a failed unit, home can render it instead. See
 `farm_ineligibility` for the reason. Cancellation does not trigger fallback.
 
+### Remote-only sequences
+
+To keep a whole range off this machine, for example instead of many
+`render.frame --farm remote` calls that each pay an offer and staging:
+
+```sh
+ba --session dolly render.sequence --farm remote --frame_start 1 --frame_end 384 \
+  --chunk_size 64 --out_dir /absolute/shot
+```
+
+Home seals the scene once and renders and calibrates nothing. When the run starts
+the broker binds it to one granted, compatible paired worker: an idle one first,
+then this machine's exact profile, then one that already staged this scene. That
+worker renders every frame, including a one-frame range, on one prepared offer
+and its warm lane, in leases of up to `min(chunk_size, 64)` frames. A worker
+already busy with other work gets the staging wait (120 s plus 1 s per MiB) to
+take its first lease; the same wait restarts whenever it holds no lease, such as
+after it yields to local work. No other worker and no home lane ever takes a
+frame. It may use all three attempts of a frame, since no home attempt is kept.
+
+There is no fallback. An unavailable or incompatible worker, a missing session
+grant, a refused or failed frame, a lost connection (a reconnect is a new
+connection), revocation, an expired wait, an older broker or an
+unsupported scene (as for remote stills: Cycles, 8-bit RGB/RGBA PNG, no border
+or multiview, sealable inputs) fails the call. Broker refusals include
+`details.reason`; a failed active batch also names its `worker` and gives
+`verified`/`total` counts. Cancellation stops the job. Nothing is published and no frame
+renders here. `--farm-calibration` other than `off` is refused: no frame is
+compared. Frame reuse is off (`frame_reuse.reason: farm_remote`), so worker
+frames never enter or come from this machine's store. `device` and `farm.device`
+name the worker's backend; `farm.profile: mixed` adds a warning that no pixel
+comparison was made. `ba status` shows the job with `placement: batch`, its
+`worker` and `home_frames: 0`. The default `--farm shared` is unchanged.
+
 For `render.sequence`, `.bfluid` means **Baku Fluid**. On a mesh object set
 `baku_fluid_sequence_dir` to `//take` and `baku_fluid_layer` to `liquid`,
 `spray`, `wetting`, `thin_film` or `shallow_water`. Spray also supports native
