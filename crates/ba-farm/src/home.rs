@@ -2,7 +2,7 @@
 //! authenticated peer cannot enumerate or fetch the store by content hash.
 use crate::{
     CancellationToken, Hash, Id, Unit,
-    broker::{Bundle, Cohort, Home, Peer, PeerLink, State},
+    broker::{Bundle, Cohort, Home, Invalid, Peer, PeerLink, State},
     endpoint::{ALPN, Network},
     leases::{Lease, Owner},
     link::{BEAT, HEARTBEAT_MS, HELLO, Hello, LEASE_MS, Link},
@@ -714,7 +714,33 @@ impl Home {
         Ok(())
     }
 
+    /// [`Self::receive_unit`], recording for a batch that the worker's result (rather than
+    /// its connection) failed verification, so the batch fails as `invalid_result`.
     async fn receive_frame(
+        &self,
+        link: &mut Link,
+        o: &Offer,
+        attempt: Id,
+        unit: Unit,
+        traffic: &mut Traffic,
+    ) -> Result<bool> {
+        let received = self.receive_unit(link, o, attempt, unit, traffic).await;
+        if let Err(error) = &received
+            && Invalid::caused(error)
+            && let Some(r) = self.lock().runs.get_mut(&o.scope.run).filter(|r| {
+                r.remote_only()
+                    && r.refusal
+                        .as_ref()
+                        .is_none_or(|v| v["reason"] == "local_priority")
+            })
+        {
+            r.refusal =
+                Some(serde_json::json!({"reason":"invalid_result","worker":o.peer.to_string()}));
+        }
+        received
+    }
+
+    async fn receive_unit(
         &self,
         link: &mut Link,
         o: &Offer,
@@ -756,20 +782,20 @@ impl Home {
             warning_codes,
         } = message
         else {
-            bail!("expected result")
+            return Err(Invalid("expected result").into());
         };
         let recipe = o.bundle.manifest.recipe;
-        ensure!(
-            run == o.scope.run
-                && a == attempt
-                && ordinal == unit.ordinal
-                && profile == o.profile
-                && recipe.dimensions() == Some([w, h])
-                && (1..=MAX_IMAGE as u64).contains(&len)
-                && timing_ms <= 600_000
-                && warning_codes.is_empty(),
-            "invalid frame receipt"
-        );
+        if !(run == o.scope.run
+            && a == attempt
+            && ordinal == unit.ordinal
+            && profile == o.profile
+            && recipe.dimensions() == Some([w, h])
+            && (1..=MAX_IMAGE as u64).contains(&len)
+            && timing_ms <= 600_000
+            && warning_codes.is_empty())
+        {
+            return Err(Invalid("invalid frame receipt").into());
+        }
         {
             let s = self.lock();
             self.authorize(&s, o)?;
@@ -801,11 +827,10 @@ impl Home {
                     Expected::Descriptor(chunk_table_root, None),
                 )
                 .await?;
-            let manifest = Manifest::decode(&table)?;
-            ensure!(
-                manifest.sha256 == sha256 && manifest.len == len && manifest.recipe == recipe,
-                "wrong result table"
-            );
+            let manifest = Manifest::decode(&table).map_err(|_| Invalid("undecodable table"))?;
+            if !(manifest.sha256 == sha256 && manifest.len == len && manifest.recipe == recipe) {
+                return Err(Invalid("wrong result table").into());
+            }
             let mut image = Vec::with_capacity(len as usize);
             for (i, chunk) in manifest.chunks.iter().enumerate() {
                 self.renew(o, attempt)?;
@@ -828,7 +853,9 @@ impl Home {
                 image.extend_from_slice(&data);
             }
             tokio::task::spawn_blocking(move || {
-                manifest.verify(&image)?;
+                manifest
+                    .verify(&image)
+                    .map_err(|_| Invalid("result does not match its table"))?;
                 Ok::<_, anyhow::Error>(image)
             })
             .await?
@@ -839,26 +866,9 @@ impl Home {
             Duration::from_secs(600),
         )
         .await?;
-        let digest = match self
+        let digest = self
             .commit(run, o.owner, attempt, unit, image, timing_ms)
-            .await
-        {
-            Ok(digest) => digest,
-            Err(error) => {
-                // A batch fails when this conversation ends; say that its result was refused.
-                if let Some(r) = self.lock().runs.get_mut(&run).filter(|r| {
-                    r.remote_only()
-                        && r.refusal
-                            .as_ref()
-                            .is_none_or(|v| v["reason"] == "local_priority")
-                }) {
-                    r.refusal = Some(
-                        serde_json::json!({"reason":"invalid_result","worker":o.peer.to_string()}),
-                    );
-                }
-                return Err(error);
-            }
-        };
+            .await?;
         if let Some(r) = self.lock().runs.get_mut(&run) {
             r.output += traffic.output - before;
         }

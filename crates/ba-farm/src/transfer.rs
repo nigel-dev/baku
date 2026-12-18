@@ -158,7 +158,11 @@ impl Traffic {
             );
             self.charge(link, credit.kind, chunk.len)?;
             let data = stream.read_to_end(chunk.len as usize).await?;
-            chunk.check(&data)?;
+            // Complete bytes that hash wrongly are corrupt, not a lost peer. A
+            // returned chunk is the worker's verified result.
+            if chunk.check(&data).is_err() {
+                return Err(crate::broker::Invalid("chunk hash mismatch").into());
+            }
             link.send(Message::DataAck {
                 transfer: header.transfer_id,
                 hash: chunk.sha256,

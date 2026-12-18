@@ -91,6 +91,26 @@ impl std::fmt::Display for Failure {
 
 impl std::error::Error for Failure {}
 
+/// A worker returned bytes or a receipt that fail verification (a corrupt chunk, a wrong
+/// table or image, an undecodable PNG), as opposed to a lost connection or a stale lease.
+#[derive(Debug)]
+pub(crate) struct Invalid(pub &'static str);
+
+impl std::fmt::Display for Invalid {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "invalid worker result: {}", self.0)
+    }
+}
+
+impl std::error::Error for Invalid {}
+
+impl Invalid {
+    /// Whether `error` (or anything it wraps) is a verification failure.
+    pub(crate) fn caused(error: &anyhow::Error) -> bool {
+        error.chain().any(|cause| cause.is::<Self>())
+    }
+}
+
 pub(crate) struct Bundle {
     pub scene: Arc<dyn AsRef<[u8]> + Send + Sync>,
     pub manifest: Manifest,
@@ -171,6 +191,8 @@ pub(crate) struct Run {
     remote: Option<RemoteReceipt>,
     /// The one connection a [`Placement::Batch`] run may lease to, chosen at start.
     bound: Option<Owner>,
+    /// A batch stopped on its own failure (its `refusal` says why), not on cancellation.
+    failed: bool,
 }
 
 impl Run {
@@ -296,7 +318,7 @@ impl Run {
             .collect();
         json!({
             "session":self.spec.session, "job":self.spec.job,
-            "stage":if self.scheduler.complete() {"complete"} else if self.cancel.is_cancelled() {"cancelled"} else {"render"},
+            "stage":if self.scheduler.complete() {"complete"} else if self.failed {"failed"} else if self.cancel.is_cancelled() {"cancelled"} else {"render"},
             "verified":self.scheduler.verified(), "total":self.spec.frames.len(),
             "in_flight":self.scheduler.in_flight(), "retries":self.scheduler.retries(),
             "input_bytes_sent":self.input, "cache_hit_bytes":self.hits,
@@ -750,6 +772,18 @@ impl Home {
         EndpointId::from_bytes(&owner.peer).map_err(|_| "worker_offline")
     }
 
+    /// Why a batch that [`Self::start`] declined could not start now: its session closed,
+    /// or [`Self::batch_worker`]'s current reason. The state can change between calls, so
+    /// `worker_unavailable` covers a race in which a worker became usable again.
+    pub fn batch_refusal(&self, session: &str, generation: Id, device: Device) -> &'static str {
+        if !(self.0.check)(session, generation) {
+            return "session_closed";
+        }
+        self.batch_worker(generation, device)
+            .err()
+            .unwrap_or("worker_unavailable")
+    }
+
     /// Prefer an idle lane, then this machine's exact profile, then a worker that already
     /// staged `scene`. Ties follow the stable peer order. The error is the most specific
     /// reason seen: a busy or refusing match, an incompatible profile, a missing session
@@ -878,6 +912,7 @@ impl Home {
         if let Some(detail) = self.batch_failure(s, r, now) {
             let r = s.runs.get_mut(&id).context("run closed")?;
             r.refusal = Some(detail.clone());
+            r.failed = true;
             return Err(Failure(detail).into());
         }
         let r = s.runs.get_mut(&id).context("run closed")?;
@@ -1030,6 +1065,7 @@ impl Home {
                 remote_until,
                 remote: None,
                 bound,
+                failed: false,
             },
         );
         s.order.push_back(id);
@@ -1066,6 +1102,11 @@ impl Home {
         if s.peers.get(&id).is_some_and(|p| p.owner == owner) {
             s.peers.remove(&id);
             for run in s.runs.values_mut() {
+                // Another worker's loss is not a batch's: it can neither have held a
+                // unit of the batch nor explain why the batch's own worker stopped.
+                if run.bound.is_some_and(|bound| bound != owner) {
+                    continue;
+                }
                 if !run.scheduler.complete() && !run.declined.contains(&owner.peer) {
                     run.refusal.get_or_insert_with(
                         || json!({"reason":"worker_offline","worker":id.to_string()}),
@@ -1088,10 +1129,9 @@ impl Home {
         bytes: Vec<u8>,
         elapsed_ms: u64,
     ) -> Result<Hash> {
-        ensure!(
-            (1..=MAX_IMAGE).contains(&bytes.len()),
-            "invalid image length"
-        );
+        if !(1..=MAX_IMAGE).contains(&bytes.len()) {
+            return Err(Invalid("invalid image length").into());
+        }
         let this = self.clone();
         let stopped = CancellationToken::new();
         let _cancel = stopped.clone().drop_guard();
@@ -1122,7 +1162,9 @@ impl Home {
             };
             let reference = probe.map(|_| journal.access(|j| j.read(0))).transpose()?;
             let digest = sha256(&bytes);
-            let image = (this.0.decode)(&bytes, dimensions)?;
+            // The peer's bytes, not the connection, are at fault.
+            let image =
+                (this.0.decode)(&bytes, dimensions).map_err(|_| Invalid("undecodable image"))?;
             let stored = sha256(&image);
             let metrics = reference
                 .map(|reference| png::compare(&reference, &image, dimensions))
@@ -2249,6 +2291,89 @@ mod remote_first {
         assert!(rig.driver.offer(lane).unwrap().is_none());
         assert_eq!(failure(&mut run)["reason"], "worker_offline");
         assert_eq!(rig.driver.home.lock().runs[&run.id()].local_count, 0);
+        // Status keeps the failure, not the cancellation that fences the ended run.
+        drop(run);
+        let job = &rig.driver.home.snapshot()["jobs"][0];
+        assert_eq!(job["stage"], "failed", "{job}");
+        assert_eq!(job["ineligibility"]["reason"], "worker_offline", "{job}");
+    }
+
+    #[tokio::test]
+    async fn another_workers_loss_never_taints_a_batch_bound_elsewhere() {
+        let mut rig = rig(CPU, CPU, false);
+        // Bound to the only worker connected at start.
+        let mut run = rig
+            .driver
+            .home
+            .start(batch(0..4, 1), GENERATION, scene())
+            .unwrap()
+            .unwrap();
+        let other = second(&mut rig, 102, CPU);
+        let envelope = rig.driver.offer(rig.lane).unwrap().unwrap();
+        rig.driver.fetch(&envelope).unwrap();
+        let lease = rig.driver.take(&envelope).unwrap().unwrap();
+        rig.driver.disconnect(other);
+        assert!(
+            step(&mut run).is_none(),
+            "an unrelated loss failed the batch"
+        );
+        assert!(rig.driver.home.lock().runs[&run.id()].refusal.is_none());
+        rig.driver
+            .deliver(&envelope, lease.attempt, lease.units[0], png(0))
+            .await
+            .unwrap();
+        assert!(matches!(step(&mut run), Some(Ok(Event::Verified { .. }))));
+        // The bound worker's own failure is reported as itself, not as the other's loss.
+        rig.driver.take(&envelope).unwrap().unwrap();
+        rig.driver.decline(&envelope, Reason::Failed);
+        let detail = failure(&mut run);
+        assert_eq!(detail["reason"], "worker_render_failed", "{detail}");
+        assert_eq!(detail["worker"], rig.lane.id.to_string());
+        drop(run);
+        let job = &rig.driver.home.snapshot()["jobs"][0];
+        assert_eq!(job["stage"], "failed");
+        assert_eq!(job["ineligibility"]["reason"], "worker_render_failed");
+    }
+
+    #[test]
+    fn a_declined_batch_start_names_its_current_reason() {
+        let mut rig = rig(CPU, CPU, false);
+        // A usable worker: a start that still failed lost a race.
+        assert_eq!(
+            rig.driver
+                .home
+                .batch_refusal("shot", GENERATION, Device::Cpu),
+            "worker_unavailable"
+        );
+        rig.driver.credit(rig.lane, false).unwrap();
+        assert_eq!(
+            rig.driver
+                .home
+                .batch_refusal("shot", GENERATION, Device::Cpu),
+            "local_priority"
+        );
+        rig.driver.disconnect(rig.lane);
+        assert_eq!(
+            rig.driver
+                .home
+                .batch_refusal("shot", GENERATION, Device::Cpu),
+            "worker_offline"
+        );
+        Arc::get_mut(&mut rig.driver.home.0).unwrap().check = Box::new(|_, _| false);
+        assert_eq!(
+            rig.driver
+                .home
+                .batch_refusal("shot", GENERATION, Device::Cpu),
+            "session_closed"
+        );
+    }
+
+    #[test]
+    fn invalid_results_are_told_apart_from_lost_connections() {
+        let corrupt = anyhow::Error::from(Invalid("chunk hash mismatch")).context("receive");
+        assert!(Invalid::caused(&corrupt));
+        let lost = anyhow::anyhow!("connection lost").context("receive");
+        assert!(!Invalid::caused(&lost));
     }
 
     #[tokio::test]
@@ -2439,9 +2564,13 @@ mod remote_first {
                 .take(&envelope)
                 .map_or(true, |lease| lease.is_none())
         );
-        let s = rig.driver.home.lock();
-        assert_eq!(s.runs[&run.id()].local_count, 0);
-        assert_eq!(s.runs[&run.id()].scheduler.verified(), 0);
+        {
+            let s = rig.driver.home.lock();
+            assert_eq!(s.runs[&run.id()].local_count, 0);
+            assert_eq!(s.runs[&run.id()].scheduler.verified(), 0);
+        }
+        drop(run);
+        assert_eq!(rig.driver.home.snapshot()["jobs"][0]["stage"], "cancelled");
     }
 
     #[tokio::test]

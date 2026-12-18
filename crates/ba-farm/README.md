@@ -151,7 +151,10 @@ and its warm lane, in leases of up to `min(chunk_size, 64)` frames. A worker
 already busy with other work gets the staging wait (120 s plus 1 s per MiB) to
 take its first lease; the same wait restarts whenever it holds no lease, such as
 after it yields to local work. No other worker and no home lane ever takes a
-frame. It may use all three attempts of a frame, since no home attempt is kept.
+frame. Each lease consumes one of the three attempts for every frame in it,
+even if the worker yields. Three yields of the same frame fail the batch.
+While the batch is running, it keeps the worker across leases. Other runs
+waiting on that worker can time out before it becomes available.
 
 There is no fallback. An unavailable or incompatible worker, a missing session
 grant, a refused or failed frame, a lost connection (a reconnect is a new

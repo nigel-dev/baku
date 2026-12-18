@@ -834,16 +834,21 @@ pub(super) fn prepare_sequence(
 ) -> Result<Option<SequenceFarm>, CommandError> {
     let session = &ctx.state.session_id;
     if remote {
-        // Never local: refuse up front, but let the broker judge a worker the 1 Hz
-        // snapshot still shows busy (it may be finishing a still or warming).
+        // Never local. Refuse here only what no worker can change: the session grant and
+        // the broker itself. The 1 Hz snapshot's worker states (offline, busy, no_sandbox)
+        // are stale and order-dependent, so the broker judges workers authoritatively.
         if !ctx.config.farm {
             return Err(remote_refusal("farm_disabled"));
         }
-        match render_plan::with_client(|c| c.ineligible(session))
+        if let Some(
+            reason @ ("session_not_granted"
+            | "broker_offline"
+            | "broker_unavailable"
+            | "stale_broker"),
+        ) = render_plan::with_client(|c| c.ineligible(session))
             .unwrap_or(Some("broker_unavailable"))
         {
-            None | Some("worker_busy") => {}
-            Some(reason) => return Err(remote_refusal(reason)),
+            return Err(remote_refusal(reason));
         }
     } else if !ctx.config.farm || !report.ready(session) {
         return Ok(None);
@@ -1787,6 +1792,8 @@ enum SeqScript {
     AskHome,
     /// A shared run: decline it, so the ordinary local path renders.
     Decline,
+    /// The 1 Hz snapshot reports this reason; the broker itself accepts (CPU, exact).
+    Snapshot(&'static str),
 }
 
 #[cfg(test)]
@@ -1812,6 +1819,12 @@ fn remote_sequence(
     impl ba_protocol::farm::FarmClient for Broker {
         fn available(&self, _: &str) -> bool {
             true
+        }
+        fn ineligible(&self, _: &str) -> Option<&'static str> {
+            match self.0 {
+                SeqScript::Snapshot(reason) => Some(reason),
+                _ => None,
+            }
         }
         fn local_only(&self, _: &str, _: &'static str) {}
         fn run(
@@ -1849,6 +1862,7 @@ fn remote_sequence(
                     unreachable!("the batch lane rendered a unit");
                 }
                 SeqScript::Worker(device, exact) => (*device, *exact),
+                SeqScript::Snapshot(_) => (Device::Cpu, true),
             };
             let [w, h] = spec.recipe.dimensions().unwrap();
             for unit in units() {
@@ -2115,4 +2129,37 @@ fn the_default_sequence_placement_stays_shared() {
     assert!(result.get("farm").is_none(), "{result}");
     assert_eq!(result["farm_ineligibility"]["reason"], "worker_unavailable");
     assert_eq!(result["device"], "CPU");
+}
+
+#[test]
+fn a_remote_batch_preflight_refuses_only_grant_and_broker_reasons() {
+    // Worker states in the 1 Hz snapshot are stale: the broker judges them.
+    for stale in ["worker_offline", "worker_busy", "no_sandbox"] {
+        let run = remote_sequence(
+            "CYCLES",
+            true,
+            SeqScript::Snapshot(stale),
+            batch_params(json!({})),
+        );
+        assert_eq!(run.specs.len(), 1, "{stale} was refused before the broker");
+        assert!(run.result.is_ok(), "{stale}");
+        assert_eq!(run.published.len(), 3);
+    }
+    // No worker can change these: refused before the scene is sealed or sent.
+    for fatal in [
+        "session_not_granted",
+        "broker_offline",
+        "broker_unavailable",
+        "stale_broker",
+    ] {
+        let run = remote_sequence(
+            "CYCLES",
+            true,
+            SeqScript::Snapshot(fatal),
+            batch_params(json!({})),
+        );
+        assert!(run.specs.is_empty(), "{fatal}");
+        assert!(run.published.is_empty());
+        assert_eq!(run.result.unwrap_err().details.unwrap()["reason"], fatal);
+    }
 }

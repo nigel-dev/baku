@@ -291,7 +291,16 @@ fn session(mut s: Stream, root: &Path, home: &Home, rt: &Handle) -> Result<()> {
     };
     write(&mut s, &Reply::Upload)?;
     let split = matches!(spec.recipe.product, ba_farm::Product::Split { .. });
+    let (session_name, device) = (spec.session.clone(), spec.recipe.device);
     let Some(mut run) = home.start_stream(spec, generation, size, &mut s)? else {
+        if batch {
+            // The scene arrived but the worker went away or the broker began draining.
+            let reason = home.batch_refusal(&session_name, generation, device);
+            return write(
+                &mut s,
+                &Reply::Failed(serde_json::json!({ "reason": reason })),
+            );
+        }
         return write(&mut s, &Reply::Local);
     };
     drop(upload);

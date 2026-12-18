@@ -1428,17 +1428,14 @@ async fn a_remote_batch_fails_without_home_frames_on_an_invalid_result() -> Resu
     let detail = finish_batch(&mut run, 5)
         .await?
         .expect_err("corrupt batch succeeded");
-    assert!(
-        matches!(
-            detail["reason"].as_str(),
-            Some("invalid_result" | "worker_offline")
-        ),
-        "{detail}"
-    );
+    // The refused result, not the conversation it ended.
+    assert_eq!(detail["reason"], "invalid_result", "{detail}");
     assert_eq!(detail["worker"], a.worker.id().to_string());
     assert_eq!(detail["verified"], 0);
     drop(run);
-    assert_eq!(rig.home.snapshot()["jobs"][0]["home_frames"], 0);
+    let job = &rig.home.snapshot()["jobs"][0];
+    assert_eq!(job["home_frames"], 0);
+    assert_eq!(job["stage"], "failed", "{job}");
     assert_eq!(
         a.lane.calls.load(SeqCst),
         1,

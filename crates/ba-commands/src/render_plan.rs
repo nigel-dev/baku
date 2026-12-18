@@ -183,7 +183,15 @@ pub fn remote_hint(reason: &str) -> &'static str {
         "no_sandbox" | "cache_full" | "worker_quota" | "insufficient_disk" => {
             "The worker cannot contain or stage this scene. See `ba status` farm.workers[].reason."
         }
-        "worker_revoked" => "The worker was revoked; pair it again before retrying.",
+        "worker_revoked" | "revoked" => "The worker was revoked; pair it again before retrying.",
+        "worker_unavailable" => {
+            "No granted, compatible worker could take the batch. Check `ba status` for an \
+             idle worker and this session's grant, then retry."
+        }
+        "relay_budget" => {
+            "The worker declined: its relay traffic budget is spent. Connect the machines \
+             directly (not through the relay; `ba status` shows each worker's path), then retry."
+        }
         "worker_render_failed" | "invalid_result" | "attempt_limit" | "worker_timeout" => {
             "The worker failed a frame. Check the worker's log, then retry; nothing was published."
         }
@@ -222,4 +230,31 @@ pub fn export_hint(reason: &str) -> Option<&'static str> {
         }
         _ => return None,
     })
+}
+
+#[test]
+fn every_batch_stop_reason_has_its_own_fix() {
+    let fallback = remote_hint("something_new");
+    for reason in [
+        "worker_unavailable",
+        "worker_revoked",
+        "revoked",
+        "relay_budget",
+        "worker_offline",
+        "local_priority",
+        "remote_timeout",
+        "invalid_result",
+        "attempt_limit",
+        "session_closed",
+        "broker_refused",
+        "broker_upgrading",
+        "no_compatible_worker",
+        "session_not_granted",
+        "no_sandbox",
+        "cache_full",
+        "worker_quota",
+    ] {
+        assert_ne!(remote_hint(reason), fallback, "{reason}");
+    }
+    assert_eq!(remote_hint("revoked"), remote_hint("worker_revoked"));
 }
