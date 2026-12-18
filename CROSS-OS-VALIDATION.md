@@ -64,6 +64,25 @@ offer, so startup and transfer can outweigh faster GPU work on short jobs.
 Revoking the isolated grant during staging handed the frame back to Metal;
 cancelling during staging published no image.
 
+## Stress fixtures (fork)
+
+On `a6dbffa5`, the Windows worker rendered a 237,752,848-byte variant of
+the alley scene with an extra 1,210,000-quad grid. A single 1280 x 720
+OptiX still at 48 samples took 24.32 s end to end (12.61 s worker unit).
+
+The volume test used a Cycles scene with a point light, a plane and an
+animated OpenVDB Volume referencing the following generated gas sequence:
+
+```sh
+ba fluid solve --scene fireball --res 48 --frames 12 --format vdb --out-dir /absolute/shot/gas --allow-coarse
+```
+
+At 960 x 540 and 48 samples, home completed all 12 frames before a
+worker contributed. At 1280 x 720 and 192 samples, Metal rendered eight
+frames and OptiX four, in 16.83 s total. Frame 1 passed calibration with
+a maximum channel difference of 1. All 12 PNGs matched their broker
+receipts; there were no retries.
+
 ## Prior upstream validation
 
 Linux OptiX and Apple Metal contributed **verified frames concurrently**
