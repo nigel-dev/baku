@@ -96,6 +96,17 @@ Two independent still tests waited until the broker showed frame 75 on a
 live OptiX lease. Cancelling the job published no file. Revoking the test
 grant instead let Metal finish the job, with fallback reason `worker_failed`.
 
+### Repeated stills
+
+On `45f51f6b`, three consecutive `--farm remote` calls on the original
+1280 x 720 scene at 32 samples all rendered on OptiX. Frame 73 took
+21.60 s cold, then 6.62 s on repeat. Frame 74 took 6.37 s. Windows
+reported two warm offers, with 121,643,272 bytes reused per offer. The
+two renders of frame 73 differed by 0.00187 on average in 8-bit space.
+Increasing exposure by one stop in the test session forced a fresh worker
+render (19.33 s, `warm_offers` unchanged); the image difference rose to
+19.20. The session was discarded without writing the original scene.
+
 ## Prior upstream validation
 
 Linux OptiX and Apple Metal contributed **verified frames concurrently**
