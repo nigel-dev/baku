@@ -83,6 +83,19 @@ frames and OptiX four, in 16.83 s total. Frame 1 passed calibration with
 a maximum channel difference of 1. All 12 PNGs matched their broker
 receipts; there were no retries.
 
+The full 288-frame dolly shot ran on `a6dbffa5` at 1280 x 720, 24 samples,
+chunk size 2 and default calibration. Wall time was **761.17 s**. Metal
+rendered 101 frames (mean 6.92 s); OptiX rendered 187 (mean 3.36 s).
+The audit collected each accepted digest from the rolling broker status
+while `job.wait` blocked. All 288 output SHA-256s matched, with no retries
+or blank frames. Frame 1 passed calibration (MAE 0.434, p99.99 24).
+During the run, 65 whole-GPU memory measurements over 644 s peaked at
+12,639 MiB of 24,564 MiB on Windows. This includes other applications.
+
+Two independent still tests waited until the broker showed frame 75 on a
+live OptiX lease. Cancelling the job published no file. Revoking the test
+grant instead let Metal finish the job, with fallback reason `worker_failed`.
+
 ## Prior upstream validation
 
 Linux OptiX and Apple Metal contributed **verified frames concurrently**
