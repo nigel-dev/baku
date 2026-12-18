@@ -99,6 +99,7 @@ enum Reply {
     /// Replaces `Complete` only for a remote-first run that a worker
     /// rendered, so an actor that never asks for one never receives it.
     Remote(RemoteReceipt),
+    SplitStarted,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -266,11 +267,15 @@ fn session(mut s: Stream, root: &Path, home: &Home, rt: &Handle) -> Result<()> {
         return write(&mut s, &Reply::Local);
     };
     write(&mut s, &Reply::Upload)?;
+    let split = matches!(spec.recipe.product, ba_farm::Product::Split { .. });
     let Some(mut run) = home.start_stream(spec, generation, size, &mut s)? else {
         return write(&mut s, &Reply::Local);
     };
     drop(upload);
     configure_delivery(&s)?;
+    if split {
+        wait_for_home_range(&mut s)?;
+    }
     let (send, rx) = mpsc::sync_channel(1);
     let input = Arc::new(s.try_clone()?);
     let reader = input.clone();
@@ -294,6 +299,14 @@ fn session(mut s: Stream, root: &Path, home: &Home, rt: &Handle) -> Result<()> {
     transport::interrupt(&input, Shutdown::Both);
     let _ = pump.join();
     result
+}
+
+// Workers can lease the published run immediately. Leave an early carrier in the
+// journal, not a blocked socket write, until the actor can read it. EOF cancels.
+fn wait_for_home_range(s: &mut Stream) -> Result<()> {
+    write(s, &Reply::SplitStarted)?;
+    ensure!(read::<bool>(s)?, "split range not ready");
+    Ok(())
 }
 
 fn configure_delivery(s: &Stream) -> std::io::Result<()> {
@@ -470,6 +483,7 @@ impl FarmClient for Client {
         }
         let total = spec.frames.len() as i32;
         let remote = spec.placement == Placement::Remote;
+        let split = matches!(spec.recipe.product, ba_farm::Product::Split { .. });
         let open = Open::Start {
             actor: Some(actor),
             spec,
@@ -525,9 +539,16 @@ impl FarmClient for Client {
         });
         let result = (|| {
             broker_wait(|| std::io::copy(&mut &scene[..], &mut socket)).map_err(failed)?;
-            // The broker owns the scene: a worker can stage it while this lane works. Replies
-            // wait in the socket; cancellation still interrupts the local render.
-            lane.started()?;
+            if split {
+                match broker_wait(|| read(&mut socket)).map_err(failed)? {
+                    Reply::Local => return Ok(Outcome::Local("worker_unavailable")),
+                    Reply::SplitStarted => {
+                        lane.started()?;
+                        write(&mut socket, &true).map_err(failed)?;
+                    }
+                    _ => return Err(failed("expected split authorization")),
+                }
+            }
             let mut delivered = 0;
             loop {
                 if jobs::is_cancelled() {
@@ -605,6 +626,23 @@ fn preflight_distinguishes_grant_broker_and_worker_state() {
         )
         .unwrap();
         assert_eq!(client.ineligible("film"), expected);
+    }
+}
+
+#[test]
+fn split_delivery_requires_a_ready_actor_and_observes_disconnect() {
+    for ready in [true, false] {
+        let (mut broker, mut actor) = transport::pair().unwrap();
+        configure_delivery(&broker).unwrap();
+        let waiter = thread::spawn(move || wait_for_home_range(&mut broker));
+        assert!(matches!(read(&mut actor).unwrap(), Reply::SplitStarted));
+        assert!(!waiter.is_finished());
+        if ready {
+            write(&mut actor, &true).unwrap();
+        } else {
+            drop(actor);
+        }
+        assert_eq!(waiter.join().unwrap().is_ok(), ready);
     }
 }
 
